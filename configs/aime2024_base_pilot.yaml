@@ -1,0 +1,33 @@
+dataset:
+  repo_id: HuggingFaceH4/aime_2024
+  revision: 2fe88a2f1091d5048c0f36abc874fb997b3dd99a
+  split: train
+  exclude_asymptote: true
+
+sampling:
+  seed: 42
+  problems_per_stratum: 2
+  repeats_per_problem: 2
+  max_new_tokens: 8192
+  temperature: 0.6
+  top_p: 0.95
+
+models:
+  - id: Qwen/Qwen2.5-1.5B
+    revision: 8faed761d45a263340a0528343f099c05c9a4323
+    prompt_style: completion
+  - id: deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B
+    revision: ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562
+    prompt_style: chat
+
+runtime:
+  device: auto
+  torch_dtype: auto
+  local_files_only: false
+
+decision:
+  max_sft_sequence_length: 8192
+  min_usable_problems: 4
+  min_usable_trajectories: 6
+  retry_length_fraction: 0.25
+  bootstrap_draws: 2000

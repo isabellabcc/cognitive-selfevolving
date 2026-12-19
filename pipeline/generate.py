@@ -164,6 +164,9 @@ class TransformersBackend:
         self.dtype = str(self.model.dtype).replace("torch.", "")
         self.config = config
 
+    def stopping_criteria(self, prompt_length: int) -> Any:
+        return gsm8k_stopping_criteria(self.tokenizer, prompt_length)
+
     def generate(self, prompt: str, seed: int, max_new_tokens: int) -> dict[str, Any]:
         import numpy as np
 
@@ -181,7 +184,7 @@ class TransformersBackend:
             "do_sample": bool(sampling["do_sample"]),
             "max_new_tokens": max_new_tokens,
             "pad_token_id": self.tokenizer.eos_token_id,
-            "stopping_criteria": gsm8k_stopping_criteria(self.tokenizer, int(encoded.shape[-1])),
+            "stopping_criteria": self.stopping_criteria(int(encoded.shape[-1])),
         }
         if generation_kwargs["do_sample"]:
             generation_kwargs.update({

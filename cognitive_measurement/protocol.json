@@ -1,0 +1,73 @@
+{
+  "title": "CoT 推理块认知测量可行性验证方案",
+  "version": "gsm8k-block-measurement-v1",
+  "research_question": "同一批能力有差异的模型，在共同题库上的作答，能否给出可重复的局部子任务难度与剩余整题难度？这些难度变化能否预测独立干预后的表现？前一个问题决定量尺能否使用，后一个问题决定能否据此诊断块价值。",
+  "scope": "第一阶段限于 GSM8K ordinary 正确答案池中的数值型子任务。总体是该生成器答对且可构造题项的轨迹。单独记录未能构题的块及原因，报告可测覆盖面。训练收益另设下游实验。",
+  "sampling": {
+    "seed": 42,
+    "per_stratum": {"pilot": 8, "confirmation": 32},
+    "population": "优先从既有 ordinary_correct.jsonl 与 ordinary_manifest.json 读取固定池，按 problem_id 回连 seed_train；历史审阅 CSV 可先生成标注清单，仅用原始题干、轨迹、标识和长度。正式采集前须用原池、拆分及 private/gold_answers.jsonl 核对清单和评分键。CSV 的文件哈希仅标识导出版本。",
+    "allocation": "示范题单列。每个 problem_id 按固定种子取一条轨迹，按 completion_token_count 排序，平局按 problem_id 排序，等分为短、中、长三层。各层无放回分给 pilot 及 confirmation。一个原题及其所有前缀、改写、反事实属于同一组。保留被排除题项的记录。",
+    "lock": "用 24 题 pilot 调整切块和判分规则并选择有能力跨度的面板。确认阶段的 96 题先锁定 ID，冻结协议、面板及判据后才采响应。冻结后修订规则要使用新批次与新的独立确认题。原 STaR validation、test、few-shot 不进入认知题库。"
+  },
+  "measurement": {
+    "blocks": "两位标注者按可验证子目标切块，保存原字符起止位置、原文、子目标、单位和中间结果。可以合并完成同一目标的多句话，也可以拆开一句中的多个目标。拼接各块须能恢复原轨迹的 reasoning_text。块号只表示生成顺序。",
+    "local": "L_i 的模型输入为题干 x、已完成块 B_1…B_(i−1) 和中性的子任务问句。只问应求的量；评分端接受等价数值或预先登记的表达式。盲审问句是否直接提示解法或答案。子目标多解且无法判分时保留 unscorable 标签。",
+    "remaining": "R_i 的输入为 x、B_1…B_i 和固定的整题续答提示。完整采集 R_0 至 R_K，R_0 只有题干。若前缀已明示最终所求量及其值，将该状态列为 copy_control_only。检查正文和算式中的语义泄露，不能仅删除 ####。若仅与答案偶然同数，由两人按所指量裁定。",
+    "prompt_and_grade": "响应模型只接收该题项的 prompt。私有评分键、原块待求值、后续块及轨迹 final_text 均保存在评分侧。数值预先统一单位，主分析限唯一、可按数学等价验证的结果。R 的评分键来自 private gold，L 的评分键由两人独立按题意解出。最终数字答对只证明该任务作答正确。",
+    "worked_example": "Roque 通勤题的五句话按步行往返、骑车往返、合计时间分成三块。L₁ 问每周步行总时数，正确值 12；原块分别算出两个 6，等价解法同样得分。R₁ 用含步行计算的前缀续答整题。R₃ 的前缀已写出 16 小时，因此只测照抄效应。该示范的七份独立输入见 example_items.csv。"
+  },
+  "respondents": {
+    "candidate_panel": ["Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-1.5B", "Qwen/Qwen2.5-3B", "EleutherAI/pythia-1b", "EleutherAI/pythia-2.8b", "EleutherAI/pythia-6.9b", "facebook/opt-1.3b", "facebook/opt-2.7b"],
+    "panel_rule": "拟用 8 个基座检查点、3 个家族。用 pilot 的无前缀锚题实测能力跨度；最高与最低准确率相差不足 20 个百分点时，在 pilot 更换面板后再冻结。记录模型与 tokenizer 的实际 revision、精度、提示版本及少样本示例。参数规模仅用来招募候选模型。",
+    "collection": "每个模型做全部 L/R 题项，每个单元两次独立采样。temperature=0.7，top_p=0.95，top_k=0，max_new_tokens=384。给所有模型相同的纯文本任务格式和固定演示。按模型随机化题项顺序，每次重置上下文，seed 由主种子、模型、item_id 与 repeat_id 派生。模型身份是检查点；重复与同家族相关性在估计时保留。",
+    "response_contract": "responses.csv 的唯一键为 batch_id、item_id、model_id、repeat_id。保留实际 seed、完成文本、finish_reason、解析状态、评分状态、0/1/null、耗时及 tokens。推理异常可按同键重试并记录重试次数。格式不合法、截断、评分键无效和基础设施失败分别计数。主分析使用可评分响应，另将格式失败和截断计错重算，基础设施失败仍缺失。",
+    "cost": "每条 K 块轨迹有 K 道 L 和 K+1 道 R。若均值 K=3，120 题 × 7 项 × 8 模型 × 2 重复＝13,440 次推理，其中 pilot 2,688 次，确认阶段 10,752 次。反事实另预算 24 个前缀 × 2 个新增条件 × 2 个留出模型 × 2 重复＝192 次。按实际块数更新预算；延迟贡献审计另计。"
+  },
+  "calibration": {
+    "unit_and_scale": "列为所有轨迹的 L_i 与 R_i 题项，行为同一组模型，单元记录成功次数与有效重复数。共同作答模型和固定 pilot 锚题连接两类任务。主模型 Rasch 取 P(Y_mj=1)=sigmoid(θ_m−b_j)，约束能力均值为零，斜率固定为 1，采用部分池化使全对或全错项得到有限估计并标记极端项。输出 b、θ、区间及有效模型数。比较各批次时保留共同锚题与相同检查点并显式链接尺度。",
+    "discrimination": "2PL 为 sigmoid(a_j(θ_m−b_j))，固定 θ 的均值为 0、方差为 1，并令 a_j>0、对 log(a_j) 收缩。小面板先估任务类型共享斜率，逐项 a 只在参数恢复与留出预测均支持时解释。Rasch 的固定斜率不作为观测到的区分度。全对、全错、负经验区分或宽区间项另报。",
+    "predictive_check": "确认题按 problem_id 哈希固定轮转留出 2/8 个模型，对同题全部 L/R、重复和变体一起遮蔽。以共同 pilot 锚题估留出模型 θ，确认题的 b 只用该题另外六个模型响应估计。在遮蔽单元比较交叉熵与 Brier，分别对 L/R 报告。对照为类型均值、仅模型能力、仅题项平滑命中率，以及能力加长度/块位置/任务类型的逻辑回归。仅用可见数据拟合所有对照，按原题等权汇总。",
+    "reliability": "分别用第 1 次和第 2 次采样在同一锚尺度拟合，比较可辨识项 b 的 Spearman 相关。按原题整组 bootstrap 2,000 次出 95% 区间，保留每条轨迹内部全部块。从各模型家族依次整组留出，记录排序敏感性。检验同一原题题项的残差相关，加入模型×原题随机效应作 testlet 敏感性分析。若 L/R 整体用同一能力拟合很差，分别报告两类量尺并限制横向比较。",
+    "recovery": "在真实拟用的模型数、重复数、题项数和先导缺失率下，分别模拟 200 个已知 θ、b 的面板，额外加入同题相关及格式缺失情景。记录 θ、b 以及备选模型 a 的恢复相关、偏差和区间覆盖率；用打乱模型身份的负对照检查流程能否消除能力信号。模拟仅检验估计设计。",
+    "mirt": "可选扩展采用 P=σ(a_j·θ_m+d_j)，例如数量关系建模与算术执行两维。先用可独立判定的子目标登记 Q 矩阵、每维专属锚题、载荷方向以及尺度约束。扩大独立检查点覆盖，检验载荷恢复、跨家族稳定性与相对 2PL 的留出增益。达不到条件时保留单维结果。"
+  },
+  "block_value": {
+    "estimand": "L 的 b 描述完成子目标的局部难度。剩余难度变化 Δ_i=b(R_(i−1))−b(R_i)，正值表示该面板在读完此块后续答变容易。同步报告同模型配对成功率差 p(R_i)−p(R_(i−1)) 及区间。两端均须无答案泄露。协方差从联合拟合抽样或配对重复中保留；差值区间跨零标记为未定。",
+    "interpretation": "高 L 难度且大幅正 Δ 的块可作候选瓶颈；高 L、即时 Δ 较小的块保留延迟贡献假设。负 Δ 触发上下文干扰检查。各标签都需报告精度与覆盖。分析不施加剩余难度单调约束。",
+    "counterfactual": "从确认题预先按题等概率抽 24 题，每题盲选一个未泄露的非末块，同一前缀和题干下比较原块、删块与近等长中性复述（目标长度差≤10%，不引入数值结果或解题信息）。原块复用 R_i，删块可复用提示完全相同的 R_(i−1)；为预算保守预留两个新增条件。六个发现模型估 Δ，另两个预指定且来自不同家族的模型验证干预。按发现组 Δ 分高低两组，各 12 题，平局用种子打破。按题配对比较原块相对中性复述的增益及两组增益差，另报删块效应。",
+    "delayed_effect": "对于即时变化小的疑点，比较 H_(i+1) 或更后状态的保留与删块版本。复述或后续块若直接补回被删信息或使指代断裂，标记污染并单列。控制前缀长度、相对位置、原题难度，检查终态照抄率。",
+    "selection_hypothesis": "另批筛选的候选规则为：在同池可测轨迹中，优先保留至少一个局部难度位于同类上四分位且剩余难度下降区间下界大于零的块所在的完整轨迹。为控制长轨迹具有更多命中机会，在相同块数层内与 random 比较，以固定种子在层内按预登记预算取样。记录条件覆盖率和配额缺口，暂缺证据的轨迹保留未定标签。该规则能否改善训练须由 F 阶段验证。"
+  },
+  "experiment_matrix": [
+    {"stage": "A 构题审计", "sample": "24 题 pilot；双人独立切块及拟键", "comparison": "按字符边界精确匹配计算 F1；共同指定子目标后比较独立评分键", "primary_metric": "非末端边界 micro-F1、键一致率、可测覆盖率", "decision": "F1≥0.80，键一致率≥0.90，至少 80% 原始块可构题；报告争议与裁决", "planned_output": "blocks.csv, items.csv, scoring_keys.json, audit.csv"},
+    {"stage": "B 响应质量", "sample": "8 个模型，每项 2 次；分 L/R 报告", "comparison": "无前缀锚题、非泄露前缀、答案已明示前缀", "primary_metric": "可评分响应数/计划响应数、模型锚题正确率跨度、极端项占比", "decision": "L/R 各自可评分率≥90%，锚题能力跨度≥20 个百分点，主分析各类型中全对或全错题比例≤50%", "planned_output": "responses.csv, response_qc.json"},
+    {"stage": "C 单维标定与重测", "sample": "96 题确认；同题整组遮蔽 2 个模型", "comparison": "Rasch 对类型、模型、平滑题项、长度位置对照；两次采样分开估计", "primary_metric": "留出交叉熵差、Brier、重测 b 的 Spearman ρ", "decision": "L/R 分别要求相对最优简单对照的交叉熵改善，其配对 95% 区间下界>0；重测 ρ≥0.60 且下界>0", "planned_output": "abilities.csv, item_parameters.csv, holdout_metrics.csv, recovery.json"},
+    {"stage": "D 块价值外部检验", "sample": "24 个独立原题，每题一个非泄露区间，2 个留出模型", "comparison": "原块、删块与等长中性复述；高低预测贡献组", "primary_metric": "高低组的实际配对增益差、95% 区间与有效配对数", "decision": "增益差为正且区间下界>0 才支持以 Δ 诊断贡献；有效配对不足 24 个或区间跨零则未定", "planned_output": "block_diagnostics.csv, interventions.csv, decision.json"},
+    {"stage": "E 区分度与多维扩展", "sample": "单维通过后，按恢复实验确定扩展面板", "comparison": "1PL、共享斜率、逐项 2PL；有维度锚后另测 MIRT", "primary_metric": "模拟参数恢复、区间覆盖率、留出预测改善", "decision": "目标自由参数恢复 ρ≥0.70，标称 95% 区间覆盖 90%–98%，且相对较简模型的预测改善下界>0，才解释新增参数", "planned_output": "model_comparison.csv, recovery.json"},
+    {"stage": "F 下游筛选价值（另批）", "sample": "A–D 获支持后在同一固定池另开批次", "comparison": "认知筛选、同预算 random、长度匹配和 full 参照", "primary_metric": "validation Pass@1、选中数、监督 token、训练步数", "decision": "固定 pool_hash、基座和训练设置。按相同样本预算并另做 token 匹配比较，至少 3 个配对训练种子。只将独立训练结果用于学习价值声明", "planned_output": "selected_ids.json, selection_manifest.json, downstream_metrics.csv"}
+  ],
+  "decision_rule": {
+    "pre_registration": "以上阈值是本批拟用的判据，冻结后按原值检验。对每项保留分母、缺失数、点估计、区间与阈值。先导锚题用于模型招募；确认阶段保持评分侧盲态，并随机双审至少 20% 的确认题与作答，复核泄露和评分一致性。",
+    "measurement_pass": "A、B、C 全部通过，且 Rasch 设计的模拟 b 恢复 ρ≥0.70、95% 区间覆盖率落在 90%–98%，才判为该题域内难度测量可行。置信区间按原题整组重采；报告强制将格式失败计错后的结论。若敏感性分析反转则降为未定。",
+    "value_pass": "在难度测量通过后另判断 D。通过可报告独立干预支持的组级诊断效应。个别块仅在本块证据充分时标注。E、F 各自出结论。",
+    "inconclusive_or_fail": "关键区间跨验收界、样本或能力跨度不足、不可估项过多、缺少真实响应时为未定；在数据质量合格且精度足够时仍重复低于预设指标，报告该设置下未通过，并指出发生在构题、测量还是诊断阶段。"
+  },
+  "code_and_io": {
+    "implemented": "cognitive_measurement.prepare 生成批次清单。cognitive_measurement.irt.fit_rasch 实现单维 Rasch 联合 MAP 标定，cognitive_measurement.calibrate 读取逐次作答、汇总有效重复并标定 θ、b 和相邻 R 难度差。prepare、calibrate 均为独立入口。",
+    "fit_inputs": "在批次目录放置 items.csv 和 responses.csv。题项表必需 trajectory_id、item_id、analysis_use。对全局唯一的不透明 item_id 再填 task_type（L/R）与 block_index（L 从 1 起，R 从 0 起）；示范的 L1/R0 格式可直接解析。analysis_use 可取 primary、copy_control_only、control_only、unscorable，仅 primary 入拟合。作答表必需 batch_id、model_id、item_id、repeat_id、is_correct（0、1 或空）；当 item_id 跨轨迹重名时加 trajectory_id。可附 model_revision 和 verification_status。缺失与照抄对照单独计数。",
+    "fit_output": "运行 python -m cognitive_measurement.calibrate --outputs-root outputs --batch-id <batch_id>，可用 --items 和 --responses 指定输入。结果写入该批次的 calibration/abilities.csv、item_parameters.csv、block_diagnostics.csv 和 fit_summary.json。标定采用标准差为 2 的零均值正态先验，给出 95% 联合 Laplace 近似后验区间。delta_b 大于零表示续答变容易；每个差值的区间考虑两端估计的协方差。小面板中区间可能很宽。此区间描述参数不确定性；方案中按原题整组 bootstrap 的验收指标仍需另行评估。",
+    "planned_modules": {
+      "cognitive_measurement.items": "读取 annotation_sample、独立切块记录和私有参考键，建立 blocks.csv、公共 items.csv、私有 scoring_keys.json。item_id 由 trajectory_id、块号、任务、条件、提示版本稳定派生。",
+      "cognitive_measurement.collect": "通过 pipeline.generate.Backend.generate(prompt, seed, max_new_tokens) 驱动 TransformersBackend，复用稳定种子、parse_completion 与数值任务的 pipeline.verify.verify_record。单独构造认知提示和配置，只传入后端需要的 model、sampling。verify_record 的 raw 使用唯一 item/响应标识与原 problem_id，评分完成后映回响应键。",
+      "标定后的可行性验收": "基于已实现的 Rasch 拟合继续开发按 problem_id 整组留出、重测及跨家族检验，输出 holdout_metrics 和 recovery。2PL/MIRT 按 E 阶段的条件扩展。",
+      "cognitive_measurement.diagnose": "合并相邻 R 参数和 L 参数，登记配对区间与反事实状态。按既定阈值写 decision.json，包括结果、证据数量、缺失和失败原因。",
+      "cognitive_measurement.select": "在另批读取通过审计的诊断，写带 pool_hash 的 selected_ids.json 和 selection_manifest.json。对接 SFT 时按 ID 从同一冻结池恢复完整轨迹，另设显式训练适配入口。"
+    },
+    "shared_contracts": "沿用 problem_id、trajectory_id、model_revision、pool_hash 以及 pipeline.common 的 JSONL 读取、原子 JSON 写入、哈希及种子。直接调用 star_pool.pool_content_hash 的纯函数核验原池。独立认知配置允许多个模型和重复作答；baseline 的 load_config 校验仅服务其单轨迹贪心实验。",
+    "batch_root": "<outputs_root>/cognitive_measurement/<batch_id>/；默认 outputs_root 为仓库下的 outputs。--batch-id 必填。准备时同名目录拒绝覆盖；阶段产物归属同一批次。参数、候选池、提示、评分规则或模型权重变化时换批次。",
+    "reproduction": "从仓库根运行 python -m cognitive_measurement.prepare --batch-id gsm8k_block_pilot_002 --outputs-root outputs --star-root data/gsm8k_qwen25_1p5b_r0 。对历史 ordinary 审阅导出，可用 --review-csv PATH 替换 --star-root。收集并判分后运行同批次的 calibrate。模拟响应需单设批次并指定 --data-kind synthetic。",
+    "provenance": "准备产物为 protocol.json、experiment_matrix.csv、annotation_sample.csv、example_items.csv、example_scoring_key.json、manifest.json。后续阶段新增矩阵中列出的 CSV/JSON，并在 manifest 登记其输入哈希、协议与评分器版本、各模型 revision、种子及已完成的响应键。计划中和实测的表分别以阶段状态标识。"
+  },
+  "method_reference": "多模型响应共同估计潜在任务属性的参考为 Lalor、Wu 与 Yu（2019），Learning Latent Parameters without Human Response Patterns，https://aclanthology.org/D19-1434/ 。本批的分块、判据及样本规模是实验设计选择。"
+}
