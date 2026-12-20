@@ -1,0 +1,53 @@
+from cognitive_measurement.aime_edit_pilot import PROMPT_END, pair_rejection, score_response
+
+
+def test_score_response_recovers_multiline_and_inline_boxes():
+    assert score_response("Tentative 1</think>\nFinal answer:\n\\[\n\\boxed{204}\n\\]", "eos", True) == (204, "ok")
+    assert score_response(r"The value of \(Q+R\) is \(\boxed{699}\).", "eos", False) == (699, "ok")
+
+
+def test_score_response_distinguishes_failed_outputs():
+    assert score_response("Final answer: 204\n" + r"\boxed{1}", "eos", False) == (None, "conflicting_final")
+    assert score_response("Final answer: 33", "length", False) == (None, "length_cutoff")
+    assert score_response("Final answer: 33", "eos", True) == (None, "unfinished_reasoning")
+    assert score_response("Here is my code:\n" + chr(96) * 3 + "\nFinal answer: 42\n" + chr(96) * 3,
+                          "eos", False) == (None, "missing_final")
+
+
+def test_pair_gate_accepts_an_exact_deletion_and_excludes_answer_leakage():
+    prefix = "First derive x.\nThen solve the equation."
+    completion = prefix + "\nFinal answer: 42"
+    start = len("First derive x.\n")
+    end = len(prefix)
+    pair = {
+        "pair_id": "P", "problem_id": "problem", "trajectory_id": "trajectory",
+        "retain_item_id": "keep", "delete_item_id": "drop",
+        "span_start": str(start), "span_end": str(end), "checkpoint_end": str(end),
+        "deleted_text": prefix[start:end],
+    }
+    template = "Question:\nSolve for x.\nPartial reasoning:\n"
+    items = {
+        item_id: {
+            "problem_id": "problem", "trajectory_id": "trajectory", "pair_id": "P",
+            "collection_role": "paired_pilot", "condition": condition,
+            "prompt": template + content + PROMPT_END,
+        }
+        for item_id, condition, content in (("keep", "retain", prefix), ("drop", "delete", prefix[:start]))
+    }
+    trajectory = {
+        "problem_id": "problem", "question": "Solve for x.", "sft_fits": "1", "raw_completion": completion,
+        "near_answer_start": str(end), "explicit_answer_start": str(end + 1),
+    }
+    boundaries = {"trajectory": {start, end}}
+    keys = {"keep": 42, "drop": 42}
+    assert pair_rejection(pair, items, keys, {"trajectory": trajectory}, boundaries) == ""
+    items["drop"]["prompt"] = template + "Changed unrelated text." + PROMPT_END
+    assert pair_rejection(pair, items, keys, {"trajectory": trajectory}, boundaries) == "prompts_do_not_match_original_edit"
+    items["drop"]["prompt"] = template + prefix[:start] + PROMPT_END
+    leaking = prefix[:start] + "We get 42 as the final value."
+    pair.update(span_end=str(len(leaking)), checkpoint_end=str(len(leaking)), deleted_text=leaking[start:])
+    trajectory.update(raw_completion=leaking + "\nFinal answer: 42", near_answer_start=str(len(leaking)),
+                      explicit_answer_start=str(len(leaking) + 1))
+    boundaries["trajectory"].add(len(leaking))
+    items["keep"]["prompt"] = template + leaking + PROMPT_END
+    assert pair_rejection(pair, items, keys, {"trajectory": trajectory}, boundaries) == "answer_literal_in_prefix"

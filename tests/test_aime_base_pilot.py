@@ -4,7 +4,7 @@ from pathlib import Path
 from cognitive_measurement.aime_base_pilot import (
     generate_batch, prepare_batch, read_csv, score_answer,
 )
-from cognitive_measurement.aime_pilot_summary import REVIEW_FIELDS, summarize_batch
+from cognitive_measurement.aime_pilot_summary import summarize_batch
 from cognitive_measurement.batch import write_csv
 
 
@@ -16,7 +16,7 @@ def test_aime_scoring_distinguishes_final_answers_from_intermediate_numbers():
     assert score_answer("Final answer: 001\nExtra", "length")[1] == 1
 
 
-def test_pilot_freezes_paired_generation_and_requires_agreed_reviews(tmp_path):
+def test_pilot_freezes_paired_generation_and_selects_from_scored_candidates(tmp_path):
     dataset = tmp_path / "dataset.csv"
     write_csv(dataset, [
         {
@@ -46,7 +46,7 @@ def test_pilot_freezes_paired_generation_and_requires_agreed_reviews(tmp_path):
             calls.append((prompt, seed, max_new_tokens))
             answer = "9" if self.model_id.startswith("Qwen/") else "007"
             return {
-                "raw_completion": f"Repeat a step.\nFinal answer: {answer}",
+                "raw_completion": rf"We obtain \(\boxed{{{answer}}}\).",
                 "finish_reason": "eos", "prompt_token_count": 10, "completion_token_count": 12,
             }
 
@@ -59,17 +59,9 @@ def test_pilot_freezes_paired_generation_and_requires_agreed_reviews(tmp_path):
     assert [seed for _, seed, _ in calls[:24]] == [seed for _, seed, _ in calls[24:]]
     summarize_batch(batch)
     decision = batch / "generator_decision.json"
-    assert json.loads(decision.read_text(encoding="utf-8"))["status"] == "pending_review"
-    queue = read_csv(batch / "review_queue.csv")
-    assert len(queue) == 24
-    reviewers = [tmp_path / f"reviews{i}.csv" for i in range(2)]
-    for i, file in enumerate(reviewers):
-        write_csv(file, [
-            {**row, "reviewer_id": f"reviewer{i}", "editable": "yes", "span_start": 0, "span_end": 14,
-             "notes": "The repeat can be removed."}
-            for row in queue
-        ], REVIEW_FIELDS)
-    summarize_batch(batch, reviewers)
+    candidates = read_csv(batch / "candidate_trajectories.csv")
+    assert len(candidates) == 24
+    assert all(row["prediction"] == "7" for row in candidates)
     result = json.loads(decision.read_text(encoding="utf-8"))
     assert result["status"] == "selected"
     assert result["selected_model"] == "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"

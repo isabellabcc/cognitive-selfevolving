@@ -1,0 +1,34 @@
+seed: 42
+include_r0: false
+retest_pair_ids: [P01, P04, P06, P07]
+
+# Candidate ability levels. Measure their actual performance on common anchors.
+models:
+  - slot: weak
+    id: Qwen/Qwen2.5-1.5B
+    revision: 8faed761d45a263340a0528343f099c05c9a4323
+    prompt_style: completion
+  - slot: lower_middle
+    id: Qwen/Qwen2.5-Math-1.5B-Instruct
+    revision: aafeb0fc6f22cbf0eaeed126eff8be45b0360a35
+    prompt_style: chat
+  - slot: upper_middle
+    id: deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B
+    revision: ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562
+    prompt_style: chat
+  - slot: strong
+    id: Qwen/Qwen3-4B-Instruct-2507
+    revision: cdbee75f17c01a7cc42f958dc650907174af0554
+    prompt_style: chat
+
+runtime:
+  device: auto
+  torch_dtype: auto
+  local_files_only: true
+
+sampling:
+  do_sample: true
+  temperature: 0.6
+  top_p: 0.95
+  top_k: 0
+  max_new_tokens: 8192

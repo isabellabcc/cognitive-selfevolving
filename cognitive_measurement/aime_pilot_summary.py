@@ -1,56 +1,22 @@
-"""Summarize generator yield after independent review of editable spans."""
+"""Score stored AIME outputs and report the yield of candidate trajectories."""
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 
 from pipeline.common import PipelineError, sha256_file, stable_seed, write_json_atomic
-from .aime_base_pilot import batch_lock, planned_tasks, read_batch, read_csv
+from .aime_base_pilot import batch_lock, planned_tasks, read_batch, read_csv, score_answer
 from .batch import write_csv
 
 
-REVIEW_FIELDS = (
-    "trajectory_id", "problem_id", "question", "raw_completion",
-    "reviewer_id", "editable", "span_start", "span_end", "notes",
+CANDIDATE_FIELDS = (
+    "trajectory_id", "problem_id", "repeat_id", "model_id", "model_revision", "question",
+    "raw_completion", "final_text", "prediction", "completion_token_count", "sft_token_count", "sft_fits",
 )
-
-
-def read_reviews(review_paths, eligible):
-    reviews = defaultdict(dict)
-    for review_path in review_paths:
-        for row in read_csv(review_path):
-            tid = row["trajectory_id"]
-            reviewer = row["reviewer_id"].strip()
-            decision = row["editable"].strip().lower()
-            if not reviewer and not decision:
-                continue
-            if (tid not in eligible or not reviewer or not row["notes"].strip()
-                    or decision not in {"yes", "no"} or reviewer in reviews[tid]
-                    or len(reviews[tid]) >= 2):
-                raise PipelineError(f"Invalid or duplicate review for {tid}")
-            span = None
-            if decision == "yes":
-                start, end = int(row["span_start"]), int(row["span_end"])
-                raw = eligible[tid]["raw_completion"]
-                if not 0 <= start < end <= len(raw) or not raw[start:end].strip():
-                    raise PipelineError(f"Review span is outside the original completion for {tid}")
-                span = (start, end)
-            reviews[tid][reviewer] = span
-    return reviews
-
-
-def review_status(review):
-    if len(review) < 2:
-        return "pending"
-    first, second = review.values()
-    if first is None and second is None:
-        return "rejected"
-    if first is not None and first == second:
-        return "usable"
-    return "disagreement"
 
 
 def bootstrap_intervals(values, problems, draws, seed):
@@ -68,7 +34,7 @@ def bootstrap_intervals(values, problems, draws, seed):
     ).tolist()
 
 
-def summarize_batch(path: Path, review_paths=()):
+def summarize_batch(path: Path):
     manifest, problems = read_batch(path)
     settings = manifest["config"]["decision"]
     repeats = manifest["config"]["sampling"]["repeats_per_problem"]
@@ -76,6 +42,7 @@ def summarize_batch(path: Path, review_paths=()):
     denominator = sample_size * repeats
     models = [m["id"] for m in manifest["config"]["models"]]
     questions = {p["problem_id"]: p["question"] for p in problems}
+    gold = json.loads((path / "private" / "scoring_keys.json").read_text(encoding="utf-8"))
     output = path / "generations.csv"
     with batch_lock(path):
         if not output.exists():
@@ -89,17 +56,19 @@ def summarize_batch(path: Path, review_paths=()):
             tuple(row[field] for field in task_fields) != tasks.get(tid) for tid, row in rows.items()
         ):
             raise PipelineError("generations.csv does not match the frozen task keys")
-        eligible = {tid: row for tid, row in rows.items()
-                    if row["generation_status"] == "completed" and row["is_correct"] == "1" and row["sft_fits"] == "1"}
-        reviews = read_reviews(review_paths, eligible)
-        statuses = {tid: review_status(reviews[tid]) for tid in eligible}
-        queue = [
-            {**row, "question": questions[row["problem_id"]]}
-            for tid, row in eligible.items() if statuses[tid] in {"pending", "disagreement"}
-        ]
-        with_review = [{key: row.get(key, "") for key in REVIEW_FIELDS} for row in queue]
-        write_csv(path / "review_queue.csv", with_review, REVIEW_FIELDS)
-
+        changed = 0
+        candidates_for_export = []
+        for row in observed:
+            if row["generation_status"] != "completed":
+                continue
+            final, prediction, status = score_answer(row["raw_completion"], row["finish_reason"])
+            correct = str(int(prediction == gold[row["problem_id"]]))
+            changed += row["is_correct"] != correct
+            row.update(final_text=final, prediction=prediction, parse_status=status, is_correct=correct)
+            if correct == "1" and row["sft_fits"] == "1":
+                export = {**row, "question": questions[row["problem_id"]]}
+                candidates_for_export.append({field: export[field] for field in CANDIDATE_FIELDS})
+        write_csv(path / "candidate_trajectories.csv", candidates_for_export, CANDIDATE_FIELDS)
         results = []
         paired_counts = []
         for model_id in models:
@@ -107,9 +76,8 @@ def summarize_batch(path: Path, review_paths=()):
             completed = [row for row in generated if row["generation_status"] == "completed"]
             correct = [row for row in completed if row["is_correct"] == "1"]
             candidates = [row for row in correct if row["sft_fits"] == "1"]
-            usable = [row for row in candidates if statuses[row["trajectory_id"]] == "usable"]
             token_cost = sum(int(row["completion_token_count"]) for row in completed)
-            coverage = len({row["problem_id"] for row in usable})
+            coverage = len({row["problem_id"] for row in candidates})
             paired_counts.append([
                 sum(row["problem_id"] == problem["problem_id"] for row in correct) / repeats
                 for problem in problems
@@ -127,13 +95,10 @@ def summarize_batch(path: Path, review_paths=()):
                 "correct_but_over_sft_budget": sum(
                     int(row["sft_token_count"]) > settings["max_sft_sequence_length"] for row in correct
                 ),
-                "review_candidates": len(candidates),
-                "review_pending_or_disputed": sum(statuses[row["trajectory_id"]] in {"pending", "disagreement"}
-                                                  for row in candidates),
-                "usable_trajectories": len(usable), "usable_problems": coverage, "sampled_problems": sample_size,
-                "generation_tokens": token_cost, "tokens_per_usable": token_cost / len(usable) if usable else None,
+                "candidate_trajectories": len(candidates), "candidate_problems": coverage, "sampled_problems": sample_size,
+                "generation_tokens": token_cost, "tokens_per_candidate": token_cost / len(candidates) if candidates else None,
                 "passes_gate": (coverage >= settings["min_usable_problems"]
-                                and len(usable) >= settings["min_usable_trajectories"]),
+                                and len(candidates) >= settings["min_usable_trajectories"]),
             })
         complete = all(row["completed"] == denominator for row in results)
         paired_ci = None
@@ -148,18 +113,16 @@ def summarize_batch(path: Path, review_paths=()):
                         if row["length_without_submitted_answer"] / denominator >= settings["retry_length_fraction"]]
         model_rank = sorted(
             (row for row in results if row["passes_gate"]),
-            key=lambda row: (-row["usable_problems"], row["tokens_per_usable"]),
+            key=lambda row: (-row["candidate_problems"], row["tokens_per_candidate"]),
         )
         selected = None
         if not complete:
             status = "pending_generation"
-        elif queue:
-            status = "pending_review"
         elif model_rank:
             best = model_rank[0]
             tied = [row["model_id"] for row in model_rank if
-                    (row["usable_problems"], row["tokens_per_usable"]) ==
-                    (best["usable_problems"], best["tokens_per_usable"])]
+                    (row["candidate_problems"], row["tokens_per_candidate"]) ==
+                    (best["candidate_problems"], best["tokens_per_candidate"])]
             status = "selected" if len(tied) == 1 else "tied"
             selected = best["model_id"] if status == "selected" else None
         else:
@@ -170,7 +133,7 @@ def summarize_batch(path: Path, review_paths=()):
             "ranked_passing_models": [row["model_id"] for row in model_rank],
             "assess_length_retry_for": retry_models,
             "paired_correct_rate_ci": {"order": models, "first_minus_second_95": paired_ci},
-            "review_status": statuses, "thresholds": settings,
+            "thresholds": settings, "changed_answer_scores": changed,
+            "selection_basis": "Correct final answer and SFT sequence fit. Edit suitability is assessed during pair preparation.",
             "generations_sha256": sha256_file(output),
-            "reviews_sha256": {str(p.resolve()): sha256_file(p) for p in review_paths},
         })

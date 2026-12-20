@@ -22,6 +22,9 @@ from .batch import batch_directory, new_directory, write_csv
 PROMPT_VERSION = "aime24_base_v1"
 URL_PATTERN = re.compile(r"/2024_AIME_(I|II)_Problems/Problem_(\d{1,2})/?$")
 ANSWER_LINE = re.compile(r"^\s*(?:Final answer\s*:\s*|####\s*)(.*)$", re.IGNORECASE)
+FINAL_PHRASE = re.compile(r"(?i)\b(?:the\s+)?(?:final\s+)?answer\s*(?:is\b|:)\s*(.*)$")
+TERMINAL_BOX = re.compile(r"\\(?:boxed|fbox)\s*\{\s*([0-9]{1,3})\s*\}\s*(?:\$\$?|\\[)\]])?\.?\s*$")
+CODE_FENCE = re.compile(r"(?ms)^[ \t]*\x60\x60\x60[^\n]*\n.*?(?:^[ \t]*\x60\x60\x60[^\n]*(?:\n|$)|\Z)")
 WRAPPERS = (
     r"\$+\s*(.*?)\s*\$+", r"\\\(\s*(.*?)\s*\\\)", r"\\\[\s*(.*?)\s*\\\]",
     r"\\(?:boxed|fbox)\s*\{\s*(.*?)\s*\}", r"\*\*\s*(.*?)\s*\*\*",
@@ -146,20 +149,26 @@ def answer_number(text):
 
 def score_answer(raw, reason):
     # Ignore tentative answers inside DeepSeek's reasoning section when it is delimited.
-    lines = raw.rsplit("</think>", 1)[-1].splitlines(keepends=True)
+    visible = CODE_FENCE.sub("", raw.rsplit("</think>", 1)[-1])
+    lines = visible.splitlines(keepends=True)
     submitted = []
     for line in lines:
         if reason == "length" and not line.endswith(("\r", "\n")):
             continue
         match = ANSWER_LINE.match(line)
-        if match:
+        if match and match[1].strip():
             submitted.append(match[1].strip())
-    # A standalone terminal box also counts as a submission and can disagree with a label.
-    final_line = next((line for line in reversed(lines) if line.strip()), "")
-    if (r"\boxed" in final_line or r"\fbox" in final_line) and (
-        reason != "length" or final_line.endswith(("\r", "\n"))
-    ) and answer_number(final_line) is not None:
-        submitted.append(final_line.strip())
+    if lines and (reason != "length" or visible.endswith(("\r", "\n"))):
+        # Accept a display box on the last lines or a box at the end of a prose conclusion.
+        box = TERMINAL_BOX.search(visible)
+        last = visible.strip().splitlines()[-1] if visible.strip() else ""
+        phrase = FINAL_PHRASE.search(last)
+        if box:
+            submitted.append(box[1])
+        elif not submitted and phrase:
+            submitted.append(phrase[1])
+        elif not submitted and reason == "eos" and answer_number(visible) is not None:
+            submitted.append(visible.strip())
     if not submitted:
         return "", None, "missing_final"
     predictions = {answer_number(item) for item in submitted}
@@ -268,9 +277,7 @@ def main():
     prepare.add_argument("--config", type=Path, default=Path("configs/aime2024_base_pilot.yaml"))
     prepare.add_argument("--dataset-csv", type=Path, help="optional local AIME 2024 export")
     stages.add_parser("generate", help="run or resume planned generations")
-    summary = stages.add_parser("summarize", help="write the review queue, yield and decision")
-    summary.add_argument("--reviews", type=Path, action="append", default=[],
-                         help="CSV with completed independent reviews; repeat for multiple files")
+    stages.add_parser("summarize", help="score stored outputs and write the generator yield and decision")
     args = parser.parse_args()
     try:
         path = batch_directory(args.outputs_root, args.batch_id)
@@ -279,7 +286,7 @@ def main():
         elif args.stage == "generate":
             generate_batch(path)
         else:
-            summarize_batch(path, args.reviews)
+            summarize_batch(path)
     except (PipelineError, OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
         parser.exit(2, f"{exc}\n")
     print(path)
