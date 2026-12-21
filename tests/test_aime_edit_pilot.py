@@ -1,9 +1,25 @@
-from cognitive_measurement.aime_edit_pilot import PROMPT_END, pair_rejection, score_response
+from cognitive_measurement.aime_edit_pilot import PROMPT_END, pair_rejection, render_prompt, score_response
 
 
 def test_score_response_recovers_multiline_and_inline_boxes():
     assert score_response("Tentative 1</think>\nFinal answer:\n\\[\n\\boxed{204}\n\\]", "eos", True) == (204, "ok")
     assert score_response(r"The value of \(Q+R\) is \(\boxed{699}\).", "eos", False) == (699, "ok")
+
+
+def test_score_response_ignores_markdown_headings_and_accepts_explicit_minutes():
+    assert score_response("#### Step 1: solve for x\n### Final Answer:\n$$\n\\boxed{204}\n$$\n"
+                          "The walk takes her **204 minutes**.", "eos", False) == (204, "ok")
+    assert score_response(r"The walk will take \boxed{204} minutes.", "eos", False) == (204, "ok")
+    assert score_response(r"**Answer:** $ \boxed{204} $ minutes.", "eos", False) == (204, "ok")
+    assert score_response(r"\[\boxed{802}. \]", "eos", False) == (802, "ok")
+    assert score_response(r"\[\boxed{27 \text{ minutes}}\]", "eos", False) == (27, "ok")
+    assert score_response(r"The final answer is \boxed{1008}.", "eos", False) == (None, "malformed_final")
+
+
+def test_base_completion_cue_is_opt_in_for_new_batches():
+    prompt = "Question:\nSolve for x.\nPartial reasoning:\n" + PROMPT_END
+    assert render_prompt(prompt, "completion", None) == prompt
+    assert render_prompt(prompt, "completion_solution", None) == prompt + "\n\nSolution:\n"
 
 
 def test_score_response_distinguishes_failed_outputs():

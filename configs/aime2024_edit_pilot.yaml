@@ -7,10 +7,14 @@ models:
   - slot: weak
     id: Qwen/Qwen2.5-1.5B
     revision: 8faed761d45a263340a0528343f099c05c9a4323
-    prompt_style: completion
+    prompt_style: completion_solution
   - slot: lower_middle
     id: Qwen/Qwen2.5-Math-1.5B-Instruct
     revision: aafeb0fc6f22cbf0eaeed126eff8be45b0360a35
+    prompt_style: chat
+  - slot: middle
+    id: microsoft/Phi-3.5-mini-instruct
+    revision: 2fe192450127e6a83f7441aef6e3ca586c338b77
     prompt_style: chat
   - slot: upper_middle
     id: deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B

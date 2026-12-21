@@ -64,23 +64,26 @@ the final answer.
 
 源批次位于 `outputs/cognitive_measurement/aime24_editpilot_001/`。将整个目录及 `private/scoring_keys.json` 一起上传到 AutoDL 仓库对应位置。程序按清单校验哈希，验证原轨迹的终答与 SFT 长度、块偏移和配对身份、删除前后文本的精确差异、公式及代码边界、近答案截止点与答案数字泄露。自动通过的配对须覆盖至少 6 条不同轨迹及 4 道原题，排除原因写入 `pair_qc.csv`。现有批次的 `review_queue.csv` 作为原始轨迹表读取，只使用原文及偏移相关字段。
 
-在仓库根目录激活环境并恢复同一 `HF_HOME`。配置 `configs/aime2024_edit_pilot.yaml` 固定四个候选响应检查点，能力档位后续以共同锚题实测。先下载未缓存的模型版本，再运行下列命令。输出进入 `outputs/cognitive_measurement/aime24_editpilot_run_001/`。预设重测对被排除时，程序在冻结阶段选择同题首个通过校验的配对。同题可用配对为空时跳过。
+在仓库根目录激活环境并恢复同一 `HF_HOME`。首轮运行批次为 `aime24_editpilot_run_001`，含四个候选响应检查点。更新的配置 `configs/aime2024_edit_pilot.yaml` 将五模型面板冻结到 `aime24_editpilot_run_002`，新增候选中档 Phi-3.5-mini-instruct。Qwen2.5-1.5B 通用版在首轮 16 次都生成 1 token 后结束，解码结果全部为空。新批次在统一任务正文之后用 `Solution:` 引出补全，作答率需实测。候选能力档位由共同锚题实测。[Phi-3.5-mini-instruct 模型卡](https://huggingface.co/microsoft/Phi-3.5-mini-instruct)
 
 ~~~bash
-python -m cognitive_measurement.aime_edit_pilot prepare
-python -m cognitive_measurement.aime_edit_pilot collect
-python -m cognitive_measurement.aime_edit_pilot summarize
-python -m cognitive_measurement.aime_edit_pilot retest
-python -m cognitive_measurement.aime_edit_pilot summarize
+python -m cognitive_measurement.aime_edit_pilot --run-batch aime24_editpilot_run_002 prepare
+python -m cognitive_measurement.aime_edit_pilot --run-batch aime24_editpilot_run_002 reuse --from-run aime24_editpilot_run_001 --responses /path/to/first_round/responses.csv
+python -m cognitive_measurement.aime_edit_pilot --run-batch aime24_editpilot_run_002 collect --slot weak --slot middle --pair P01 --pair P04
+python -m cognitive_measurement.aime_edit_pilot --run-batch aime24_editpilot_run_002 summarize
+python -m cognitive_measurement.aime_edit_pilot --run-batch aime24_editpilot_run_002 collect
+python -m cognitive_measurement.aime_edit_pilot --run-batch aime24_editpilot_run_002 summarize
 ~~~
 
-8 对全部通过自动检查时首测 64 次。配置默认另锁定 4 个不同原题的配对，在首轮确认面板没有明显地板、天花板或格式瓶颈后，用第二个固定种子重测 32 次。若打开 `include_r0`，首测额外采四模型在四道原题上的无前缀表现，共 16 次。正式标定另用独立的共同锚题。
+如果已上传冻结且写有复用数据的 `aime24_editpilot_run_002/`，从受限的 `collect` 命令开始。新面板首轮总数为 80 条，其中 48 条旧响应的题干、前缀、检查点、提示模式、解码设置和种子一致，经统一判分后可复用。程序将来源哈希和数量写入 `reuse_manifest.json`。两个改动的档位需新采 32 条，可先测 8 条检查空响应和判分状态，再补齐剩余调用。这 8 条计入首轮。若继续明显空答，应换用能正常响应的检查点并重新冻结一批。
+
+预设重测对被排除时，程序在冻结阶段选择同题首个通过校验的配对。同题可用配对为空时跳过。五模型面板对 4 个锁定配对换种子重测，共 40 次。若打开 `include_r0`，首测额外采五模型在四道原题上的无前缀表现，共 20 次。正式标定另用独立的共同锚题。
 
 `responses.csv` 记录两轮逐模型响应，`response_qc.json` 报告完成率、截断、格式失败与极端题项，`paired_effects.csv` 报告第一轮的四类配对结果及正确率差，`retest_effects.csv` 在共同完成两轮的模型上计算首测与重测方向，零差单列为方向未定。此批只用于诊断响应质量和编辑效应。稳定的逐节点 2PL 参数及留出预测仍用下一节的正式设计验证。
 
 ## 4　怎样验证 2PL 确实测到了认知状态变化
 
-**面板与题库。** 先导的四档按无前缀共同锚题上的实测表现选取。候选可覆盖通用小模型、数学指令模型、1.5B 推理蒸馏模型和较大推理模型。正式标定拟用 **8 个拟合检查点 + 2 个独立验证检查点**，纳入不同模型家族。留出不同家族的验证模型优先，冻结模型 ID、revision、锚题和温度。主轨迹生成器若参与响应，用独立上下文和种子，并另做剔除它的敏感性分析。
+**面板与题库。** 模型能力按无前缀共同锚题上的实测表现确定。候选可覆盖通用小模型、数学指令模型、1.5B 推理蒸馏模型和较大推理模型。正式标定拟用 **8 个拟合检查点 + 2 个独立验证检查点**，纳入不同模型家族。留出不同家族的验证模型优先，冻结模型 ID、revision、锚题和温度。主轨迹生成器若参与响应，用独立上下文和种子，并另做剔除它的敏感性分析。
 
 从独立竞赛开发池取 **24 道共同锚题**，另以 **48 道不同原题、每题一个候选编辑**作为标定目标。锚题覆盖强弱模型能拉开差距的区间，整题按题型及先导难度分层。AIME 2024 的先导用于开发。本阶段可从剔除留出题及其近重复后的 OpenMathReasoning 中选取题意完整、终答可核验的题，使用自己的生成器获得轨迹。记录为凑足 48 道可用原题实际尝试的原题数和成本。候选兼顾疑似无效与必要推导，记录抽样层；另报整个生成池中可构题的比例。[竞赛题训练池](https://huggingface.co/datasets/nvidia/OpenMathReasoning)
 

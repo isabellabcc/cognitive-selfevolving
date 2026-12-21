@@ -20,10 +20,20 @@ from .batch import batch_directory, new_directory, write_csv
 
 
 PROMPT_VERSION = "aime24_base_v1"
+SOLUTION_CUE = "\n\nSolution:\n"
 URL_PATTERN = re.compile(r"/2024_AIME_(I|II)_Problems/Problem_(\d{1,2})/?$")
-ANSWER_LINE = re.compile(r"^\s*(?:Final answer\s*:\s*|####\s*)(.*)$", re.IGNORECASE)
+ANSWER_PARSER_VERSION = "aime_final_v2"
+ANSWER_LINE = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+)?(?:✅[ \t]*)?(?:\*\*)?(?:final[ \t]+)?answer[ \t]*:"
+    r"[ \t]*(?:\*\*)?(.*)$", re.IGNORECASE,
+)
+LEGACY_ANSWER_LINE = re.compile(r"^[ \t]*####[ \t]+(?=[\d$\\*+-])(.*)$")
 FINAL_PHRASE = re.compile(r"(?i)\b(?:the\s+)?(?:final\s+)?answer\s*(?:is\b|:)\s*(.*)$")
-TERMINAL_BOX = re.compile(r"\\(?:boxed|fbox)\s*\{\s*([0-9]{1,3})\s*\}\s*(?:\$\$?|\\[)\]])?\.?\s*$")
+MINUTE_UNIT = r"(?:\\text\s*\{\s*minutes?\s*\}|minutes?\b)"
+BOXED_VALUE = rf"\\(?:boxed|fbox)\s*\{{\s*([0-9]{{1,3}})\s*(?:{MINUTE_UNIT}\s*)?\}}"
+TERMINAL_BOX = re.compile(BOXED_VALUE + rf"(?:\s*(?:\$\$?|\\[)\]]|\*\*|\.|{MINUTE_UNIT}))*\s*$", re.IGNORECASE)
+FINAL_SECTION_BOX = re.compile(BOXED_VALUE, re.IGNORECASE)
+TRAILING_MINUTES = re.compile(rf"\s*{MINUTE_UNIT}$", re.IGNORECASE)
 CODE_FENCE = re.compile(r"(?ms)^[ \t]*\x60\x60\x60[^\n]*\n.*?(?:^[ \t]*\x60\x60\x60[^\n]*(?:\n|$)|\Z)")
 WRAPPERS = (
     r"\$+\s*(.*?)\s*\$+", r"\\\(\s*(.*?)\s*\\\)", r"\\\[\s*(.*?)\s*\\\]",
@@ -139,12 +149,12 @@ def planned_tasks(manifest, problems):
 
 
 def answer_number(text):
-    text = text.strip().rstrip(".").strip()
     while True:
+        text = TRAILING_MINUTES.sub("", text.strip().rstrip(".").strip()).strip()
         inner = next((m[1] for pattern in WRAPPERS if (m := re.fullmatch(pattern, text))), None)
         if inner is None:
             return int(text) if re.fullmatch(r"[0-9]{1,3}", text) else None
-        text = inner.strip()
+        text = inner
 
 
 def score_answer(raw, reason):
@@ -152,12 +162,20 @@ def score_answer(raw, reason):
     visible = CODE_FENCE.sub("", raw.rsplit("</think>", 1)[-1])
     lines = visible.splitlines(keepends=True)
     submitted = []
-    for line in lines:
+    final_section = None
+    for i, line in enumerate(lines):
         if reason == "length" and not line.endswith(("\r", "\n")):
             continue
-        match = ANSWER_LINE.match(line)
-        if match and match[1].strip():
-            submitted.append(match[1].strip())
+        label = ANSWER_LINE.match(line)
+        if label:
+            if label[1].strip():
+                submitted.append(label[1].strip())
+            else:
+                final_section = i + 1
+            continue
+        legacy = LEGACY_ANSWER_LINE.match(line)
+        if legacy:
+            submitted.append(legacy[1].strip())
     if lines and (reason != "length" or visible.endswith(("\r", "\n"))):
         # Accept a display box on the last lines or a box at the end of a prose conclusion.
         box = TERMINAL_BOX.search(visible)
@@ -165,6 +183,8 @@ def score_answer(raw, reason):
         phrase = FINAL_PHRASE.search(last)
         if box:
             submitted.append(box[1])
+        elif final_section is not None:
+            submitted.extend(m[1] for m in FINAL_SECTION_BOX.finditer("".join(lines[final_section:])))
         elif not submitted and phrase:
             submitted.append(phrase[1])
         elif not submitted and reason == "eos" and answer_number(visible) is not None:
@@ -192,7 +212,7 @@ class AimeBackend(TransformersBackend):
             return self.tokenizer.apply_chat_template(
                 [{"role": "user", "content": body}], tokenize=False, add_generation_prompt=True,
             )
-        return body + "\n\nSolution:\n"
+        return body + SOLUTION_CUE
 
     def sft_token_count(self, prompt, completion):
         # Matches pipeline.sft's separate prompt/completion encoding and EOS rule.

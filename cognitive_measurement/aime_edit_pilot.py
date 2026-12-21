@@ -12,11 +12,11 @@ from pathlib import Path
 import yaml
 
 from pipeline.common import PipelineError, config_hash, sha256_file, stable_seed, write_json_atomic
-from .aime_base_pilot import AimeBackend, batch_lock, read_csv, score_answer
+from .aime_base_pilot import ANSWER_PARSER_VERSION, SOLUTION_CUE, AimeBackend, batch_lock, read_csv, score_answer
 from .batch import batch_directory, new_directory, write_csv
 
 
-SLOTS = {"weak", "lower_middle", "upper_middle", "strong"}
+PROMPT_STYLES = {"completion", "completion_solution", "chat"}
 PROMPT_END = "\nContinue the reasoning and provide\nthe final answer."
 RESPONSE_FIELDS = (
     "batch_id", "item_id", "problem_id", "pair_id", "condition", "model_id", "model_revision",
@@ -42,11 +42,12 @@ def check_hashes(path, hashes):
 def read_config(config_path):
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     models = config["models"]
-    if (len(models) != 4 or {m["slot"] for m in models} != SLOTS
-            or len({m["id"] for m in models}) != 4 or any(
-                not re.fullmatch(r"[0-9a-f]{40}", m["revision"]) or m["prompt_style"] not in {"completion", "chat"}
+    if (not models or len({m["slot"] for m in models}) != len(models)
+            or len({m["id"] for m in models}) != len(models) or any(
+                not m["slot"].strip() or not m["id"].strip()
+                or not re.fullmatch(r"[0-9a-f]{40}", m["revision"]) or m["prompt_style"] not in PROMPT_STYLES
                 for m in models)):
-        raise PipelineError("Expected four distinct panel checkpoints with pinned revisions")
+        raise PipelineError("Expected distinct panel slots and checkpoints with pinned revisions")
     return config
 
 
@@ -218,22 +219,42 @@ def score_response(raw, reason, require_think_end):
     return prediction, status
 
 
-def collect(path, backend_factory=AimeBackend, repeat=1):
+def render_prompt(prompt, style, tokenizer):
+    if style == "completion_solution":
+        return prompt + SOLUTION_CUE
+    if style == "chat":
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True,
+        )
+    return prompt
+
+
+def response_seed(config, model_id, item, repeat):
+    return stable_seed(config["seed"], model_id, item["pair_id"] or item["item_id"], repeat)
+
+
+def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=()):
     manifest, items = load_run(path)
     config = manifest["config"]
     keys = load_json(path / "private" / "scoring_keys.json")
+    if set(slots) - {model["slot"] for model in config["models"]}:
+        raise PipelineError("Unknown model slot for this frozen batch")
+    models = [m for m in config["models"] if not slots or m["slot"] in slots]
     if repeat == 2:
         retest = manifest.get("retest_pair_ids", config.get("retest_pair_ids", []))
         items = [item for item in items if item["pair_id"] in retest]
         if not items:
             raise PipelineError("No retest pairs were frozen in this batch")
+    if set(pair_ids) - {item["pair_id"] for item in items}:
+        raise PipelineError("Unknown or unavailable pair ID for this round")
+    items = [item for item in items if not pair_ids or item["pair_id"] in pair_ids]
     output = path / "responses.csv"
     with batch_lock(path):
         observed = read_csv(output) if output.exists() else []
         records = {(r["model_id"], r["item_id"], int(r["repeat_id"])): r for r in observed}
         if len(records) != len(observed):
             raise PipelineError("Duplicate response keys")
-        for model in config["models"]:
+        for model in models:
             missing = [r for r in items if records.get((model["id"], r["item_id"], repeat), {})
                        .get("generation_status") != "completed"]
             if not missing:
@@ -242,12 +263,8 @@ def collect(path, backend_factory=AimeBackend, repeat=1):
             if backend.model_revision != model["revision"]:
                 raise PipelineError(f"Loaded revision differs from the frozen revision for {model['id']}")
             for item in sorted(missing, key=lambda r: stable_seed(config["seed"], model["id"], r["item_id"], "order")):
-                prompt = item["prompt"]
-                if model["prompt_style"] == "chat":
-                    prompt = backend.tokenizer.apply_chat_template(
-                        [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True,
-                    )
-                seed = stable_seed(config["seed"], model["id"], item["pair_id"] or item["item_id"], repeat)
+                prompt = render_prompt(item["prompt"], model["prompt_style"], backend.tokenizer)
+                seed = response_seed(config, model["id"], item, repeat)
                 record = {
                     **{f: item[f] for f in ("batch_id", "item_id", "problem_id", "pair_id", "condition")},
                     "model_id": model["id"], "model_revision": model["revision"], "panel_slot": model["slot"],
@@ -270,14 +287,15 @@ def collect(path, backend_factory=AimeBackend, repeat=1):
             gc.collect()
 
 
-def summarize(path):
+def summarize(path, report_dir=None):
+    report_dir = path if report_dir is None else report_dir
     manifest, items = load_run(path)
     model_ids = [m["id"] for m in manifest["config"]["models"]]
     item_ids = {r["item_id"] for r in items}
     retest_ids = set(manifest.get("retest_pair_ids", manifest["config"].get("retest_pair_ids", [])))
     retest_items = {r["item_id"] for r in items if r["pair_id"] in retest_ids}
     with batch_lock(path):
-        observed = read_csv(path / "responses.csv")
+        observed = read_csv(report_dir / "responses.csv")
         responses = {(r["model_id"], r["item_id"], int(r["repeat_id"])): r for r in observed}
         expected = {(model_id, item_id, 1) for model_id in model_ids for item_id in item_ids}
         expected_retest = {(model_id, item_id, 2) for model_id in model_ids for item_id in retest_items}
@@ -318,9 +336,9 @@ def summarize(path):
                     "matched_models": len(contrasts), "delta_first": first, "delta_second": second,
                     "same_nonzero_direction": int(first * second > 0) if first and second else None,
                 })
-        write_csv(path / "paired_effects.csv", results, PAIR_SUMMARY_FIELDS)
+        write_csv(report_dir / "paired_effects.csv", results, PAIR_SUMMARY_FIELDS)
         if retest_results:
-            write_csv(path / "retest_effects.csv", retest_results)
+            write_csv(report_dir / "retest_effects.csv", retest_results)
         primary_ids = {r["item_id"] for r in items if r["collection_role"] == "paired_pilot"}
         item_responses = [[scores[model, item, 1] for model in model_ids if (model, item, 1) in scores]
                           for item in primary_ids]
@@ -331,19 +349,24 @@ def summarize(path):
             by_model[model] = {
                 "completed": sum(r["generation_status"] == "completed" for r in model_rows),
                 "correct": sum(r["is_correct"] == "1" for r in model_rows),
+                "scored_answers": sum(r["parse_status"] == "ok" for r in model_rows),
+                "empty_responses": sum(r["generation_status"] == "completed" and not r["raw_completion"].strip()
+                                       for r in model_rows),
                 "length_cutoffs": sum(r["finish_reason"] == "length" for r in model_rows),
                 "formats_or_unfinished": sum(
                     r["generation_status"] == "completed" and r["parse_status"] not in {"ok", "length_cutoff"}
                     for r in model_rows
                 ),
             }
-        write_json_atomic(path / "response_qc.json", {
+        write_json_atomic(report_dir / "response_qc.json", {
             "batch_id": path.name, "status": "complete" if expected <= scores.keys() else "pending_generation",
             "planned": len(expected), "completed": len(scores.keys() & expected),
             "generation_errors": sum(r["generation_status"] != "completed" for r in first_rows),
             "not_attempted": len(expected) - len(first_rows),
             "retest_planned": len(expected_retest), "retest_completed": len(scores.keys() & expected_retest),
             "length_cutoffs": sum(r["finish_reason"] == "length" for r in first_rows),
+            "empty_responses": sum(r["generation_status"] == "completed" and not r["raw_completion"].strip()
+                                   for r in first_rows),
             "format_or_unfinished_failures": sum(
                 r["parse_status"] not in {"ok", "length_cutoff"} and r["generation_status"] == "completed"
                 for r in first_rows
@@ -357,6 +380,104 @@ def summarize(path):
         })
 
 
+def rescore(path, source_responses):
+    """Apply one frozen answer parser to saved generations without changing their source."""
+    manifest, items = load_run(path)
+    keys = load_json(path / "private" / "scoring_keys.json")
+    expected_items = {r["item_id"]: r for r in items}
+    revisions = {m["id"]: m["revision"] for m in manifest["config"]["models"]}
+    source_hash = sha256_file(source_responses)
+    rows = read_csv(source_responses)
+    original_fields = ("prediction", "parse_status", "is_correct")
+    changed = 0
+    for row in rows:
+        item = expected_items.get(row["item_id"])
+        fields = ("batch_id", "problem_id", "pair_id", "condition")
+        if (item is None or any(row[field] != item[field] for field in fields)
+                or row["model_revision"] != revisions.get(row["model_id"])):
+            raise PipelineError(f"Stored response does not match the frozen design: {row['item_id']}")
+        row.update({"original_" + field: row[field] for field in original_fields})
+        if row["generation_status"] != "completed":
+            continue
+        prediction, status = score_response(
+            row["raw_completion"], row["finish_reason"], row["parse_status"] == "unfinished_reasoning",
+        )
+        correct = str(int(prediction == keys[row["item_id"]]))
+        changed += correct != row["is_correct"]
+        row.update(prediction=prediction, parse_status=status, is_correct=correct)
+
+    destination = path / ("rescored_" + ANSWER_PARSER_VERSION)
+    with new_directory(destination) as stage:
+        write_csv(stage / "responses.csv", rows, RESPONSE_FIELDS + tuple("original_" + f for f in original_fields))
+        summarize(path, report_dir=stage)
+        write_json_atomic(stage / "rescore_manifest.json", {
+            "batch_id": path.name, "answer_parser_version": ANSWER_PARSER_VERSION,
+            "source_responses": str(source_responses.resolve()), "source_responses_sha256": source_hash,
+            "frozen_run_sha256": sha256_file(path / "run_manifest.json"),
+            "responses": len(rows), "binary_scores_changed": changed,
+        })
+    print(destination)
+
+
+def reuse_first_round(path, previous, source_responses):
+    """Reuse completed responses for identical prompts, model settings and seeds."""
+    manifest, new_items = load_run(path)
+    old_manifest, old_items = load_run(previous)
+    config, old_config = manifest["config"], old_manifest["config"]
+    if path == previous or any(config[k] != old_config[k] for k in ("seed", "sampling", "runtime")):
+        raise PipelineError("Reuse requires a different batch with identical sampling, seed and runtime settings")
+    keys = load_json(path / "private" / "scoring_keys.json")
+    old_keys = load_json(previous / "private" / "scoring_keys.json")
+    old_models = {m["id"]: m for m in old_config["models"]}
+    shared_models = {m["id"]: m for m in config["models"] if m == old_models.get(m["id"])}
+    old_items = {r["item_id"]: r for r in old_items}
+    body_fields = ("prompt", "problem_id", "trajectory_id", "pair_id", "condition")
+    shared_items = {
+        r["item_id"]: r for r in new_items
+        if r["item_id"] in old_items and keys[r["item_id"]] == old_keys.get(r["item_id"])
+        and all(r[k] == old_items[r["item_id"]][k] for k in body_fields)
+    }
+    source_hash = sha256_file(source_responses)
+    reused = {}
+    for row in read_csv(source_responses):
+        if row["repeat_id"] != "1" or row["generation_status"] != "completed":
+            continue
+        item_id, model_id = row["item_id"], row["model_id"]
+        if item_id not in shared_items or model_id not in shared_models:
+            continue
+        model, item = shared_models[model_id], shared_items[item_id]
+        if (row["batch_id"] != previous.name or row["model_revision"] != model["revision"]
+                or row["panel_slot"] != model["slot"] or int(row["seed"]) != response_seed(config, model_id, item, 1)
+                or any(row[k] != item[k] for k in ("problem_id", "pair_id", "condition"))
+                or (model_id, item_id) in reused):
+            raise PipelineError(f"Source response does not match the reusable frozen task: {model_id} {item_id}")
+        prediction, status = score_response(
+            row["raw_completion"], row["finish_reason"], row["parse_status"] == "unfinished_reasoning",
+        )
+        reused[model_id, item_id] = {
+            **{field: row[field] for field in RESPONSE_FIELDS},
+            "batch_id": path.name, "prediction": prediction, "parse_status": status,
+            "is_correct": int(prediction == keys[item_id]),
+        }
+    if not reused:
+        raise PipelineError("No completed first-round responses match the new frozen batch")
+    output = path / "responses.csv"
+    with batch_lock(path):
+        if output.exists():
+            raise PipelineError(f"Reuse must occur before new collection begins: {output}")
+        write_json_atomic(path / "reuse_manifest.json", {
+            "batch_id": path.name, "previous_batch": previous.name,
+            "previous_run_sha256": sha256_file(previous / "run_manifest.json"),
+            "source_responses_sha256": source_hash,
+            "answer_parser_version": ANSWER_PARSER_VERSION,
+            "reused_counts_by_model": {
+                model_id: sum(key[0] == model_id for key in reused) for model_id in shared_models
+            },
+        })
+        write_csv(output, reused.values(), RESPONSE_FIELDS)
+    print(f"Reused {len(reused)} first-round responses")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--outputs-root", type=Path, default=Path("outputs"))
@@ -365,17 +486,31 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     prep = sub.add_parser("prepare")
     prep.add_argument("--config", type=Path, default=Path("configs/aime2024_edit_pilot.yaml"))
-    sub.add_parser("collect")
+    initial = sub.add_parser("collect")
+    initial.add_argument("--slot", action="append", default=[], help="run only this frozen panel slot (repeatable)")
+    initial.add_argument("--pair", action="append", default=[], help="run only this frozen pair (repeatable)")
     sub.add_parser("retest")
     sub.add_parser("summarize")
+    regrade = sub.add_parser("rescore", help="regrade stored outputs into a separate report directory")
+    regrade.add_argument("--responses", required=True, type=Path)
+    reuse = sub.add_parser("reuse", help="reuse completed responses with identical frozen settings")
+    reuse.add_argument("--from-run", required=True)
+    reuse.add_argument("--responses", required=True, type=Path)
     args = parser.parse_args()
     try:
         source = batch_directory(args.outputs_root, args.source_batch)
         destination = batch_directory(args.outputs_root, args.run_batch)
         if args.command == "prepare":
             prepare_run(source, destination, args.config)
-        elif args.command in {"collect", "retest"}:
-            collect(destination, repeat=2 if args.command == "retest" else 1)
+        elif args.command == "collect":
+            collect(destination, slots=args.slot, pair_ids=args.pair)
+        elif args.command == "retest":
+            collect(destination, repeat=2)
+        elif args.command == "rescore":
+            rescore(destination, args.responses)
+        elif args.command == "reuse":
+            previous = batch_directory(args.outputs_root, args.from_run)
+            reuse_first_round(destination, previous, args.responses)
         else:
             summarize(destination)
     except (PipelineError, OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
