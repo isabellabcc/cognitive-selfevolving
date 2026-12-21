@@ -22,13 +22,14 @@ from .batch import batch_directory, new_directory, write_csv
 PROMPT_VERSION = "aime24_base_v1"
 SOLUTION_CUE = "\n\nSolution:\n"
 URL_PATTERN = re.compile(r"/2024_AIME_(I|II)_Problems/Problem_(\d{1,2})/?$")
-ANSWER_PARSER_VERSION = "aime_final_v2"
+ANSWER_PARSER_VERSION = "aime_final_v3"
 ANSWER_LINE = re.compile(
     r"^[ \t]*(?:#{1,6}[ \t]+)?(?:✅[ \t]*)?(?:\*\*)?(?:final[ \t]+)?answer[ \t]*:"
     r"[ \t]*(?:\*\*)?(.*)$", re.IGNORECASE,
 )
 LEGACY_ANSWER_LINE = re.compile(r"^[ \t]*####[ \t]+(?=[\d$\\*+-])(.*)$")
-FINAL_PHRASE = re.compile(r"(?i)\b(?:the\s+)?(?:final\s+)?answer\s*(?:is\b|:)\s*(.*)$")
+FINAL_PHRASE = re.compile(r"(?i)\b(?:the\s+)?(?:final\s+)?answer\s*(?:is\b\s*:?|:)\s*(.*)$")
+AIME_SUM_ANSWER = re.compile(r"(?:m\s*\+\s*n|q\s*\+\s*r)\s*=\s*([0-9]{1,3})", re.IGNORECASE)
 MINUTE_UNIT = r"(?:\\text\s*\{\s*minutes?\s*\}|minutes?\b)"
 BOXED_VALUE = rf"\\(?:boxed|fbox)\s*\{{\s*([0-9]{{1,3}})\s*(?:{MINUTE_UNIT}\s*)?\}}"
 TERMINAL_BOX = re.compile(BOXED_VALUE + rf"(?:\s*(?:\$\$?|\\[)\]]|\*\*|\.|{MINUTE_UNIT}))*\s*$", re.IGNORECASE)
@@ -153,6 +154,9 @@ def answer_number(text):
         text = TRAILING_MINUTES.sub("", text.strip().rstrip(".").strip()).strip()
         inner = next((m[1] for pattern in WRAPPERS if (m := re.fullmatch(pattern, text))), None)
         if inner is None:
+            equation = AIME_SUM_ANSWER.fullmatch(text)
+            if equation:
+                return int(equation[1])
             return int(text) if re.fullmatch(r"[0-9]{1,3}", text) else None
         text = inner
 

@@ -81,6 +81,24 @@ python -m cognitive_measurement.aime_edit_pilot --run-batch aime24_editpilot_run
 
 `responses.csv` 记录两轮逐模型响应，`response_qc.json` 报告完成率、截断、格式失败与极端题项，`paired_effects.csv` 报告第一轮的四类配对结果及正确率差，`retest_effects.csv` 在共同完成两轮的模型上计算首测与重测方向，零差单列为方向未定。此批只用于诊断响应质量和编辑效应。稳定的逐节点 2PL 参数及留出预测仍用下一节的正式设计验证。
 
+### 同模型多次续答与累积前缀对照
+
+`aime24_checkpoint_rollout_002` 从源批次 `aime24_editpilot_001` 的四道 AIME 题各取一条正确轨迹。每题有三个状态。R₀ 只有题干，早前缀止于相关方程或初始计数，晚前缀包含解出的关键中间量并止于终答之前。两个前缀来自同一轨迹，早前缀等于将晚前缀末尾新增的连续区间删除后的文本。所有输入使用既定的剩余认知需求模板。不同输入的字符偏移、提示和两节点之间的新增原文分别保存。[先导配置](../configs/aime2024_checkpoint_rollout.yaml)
+
+新版面板用已有缓存的 Phi-3.5 Mini、Qwen2.5-Math-1.5B-Instruct 和 DeepSeek-R1-Distill-Qwen-1.5B。上一轮 16 个带前缀输入上三者分别答对 2、5、14 个，提供低、中、高的候选响应水平。每个模型在每题每个状态采六次，共 216 次。同一个模型在同一题的三个状态中共享每次重复的种子。
+
+Qwen 数学指令版的上下文为 4,096 tokens。采集前将该模型的所有提示用实际聊天模板渲染，并按最长提示计算统一续答上限，即配置的 8,192 和“上下文上限减去最长提示 tokens”两者取小。三个状态使用同一个模型专属上限。程序在 `generation_budgets.json` 记录各模型实际预算，断点续跑时核对。模型之间首先比较各自从 R₀ 到晚前缀的增益。[Qwen Math 配置](https://huggingface.co/Qwen/Qwen2.5-Math-1.5B-Instruct/blob/main/config.json)
+
+从仓库根目录执行下列命令。上传已冻结目录后，从 `collect` 开始。也可以先只采每个状态两次，再补齐剩余四次，调用按同一批次续跑。
+
+~~~bash
+python -m cognitive_measurement.aime_checkpoint_rollout --run-batch aime24_checkpoint_rollout_002 prepare
+python -m cognitive_measurement.aime_checkpoint_rollout --run-batch aime24_checkpoint_rollout_002 collect
+python -m cognitive_measurement.aime_checkpoint_rollout --run-batch aime24_checkpoint_rollout_002 summarize
+~~~
+
+`checkpoint_rates.csv` 报告每道题各状态的答对次数、续答次数、生成截断和判分失败。`checkpoint_effects.csv` 报告晚前缀相对 R₀、早前缀相对 R₀、晚前缀相对早前缀的同种子配对差值，并给出两侧都可判分时的敏感性统计。主要对比是晚前缀相对 R₀，晚前缀相对早前缀反映增加的连续推理区间能否进一步提高续答率。汇总按原题等权。四道题上的重复作答用于检验同模型的成功率变化，正式 IRT 标定继续使用多检查点响应面板和独立锚题。
+
 ## 4　怎样验证 2PL 确实测到了认知状态变化
 
 **面板与题库。** 模型能力按无前缀共同锚题上的实测表现确定。候选可覆盖通用小模型、数学指令模型、1.5B 推理蒸馏模型和较大推理模型。正式标定拟用 **8 个拟合检查点 + 2 个独立验证检查点**，纳入不同模型家族。留出不同家族的验证模型优先，冻结模型 ID、revision、锚题和温度。主轨迹生成器若参与响应，用独立上下文和种子，并另做剔除它的敏感性分析。

@@ -1,4 +1,6 @@
-from cognitive_measurement.aime_edit_pilot import PROMPT_END, pair_rejection, render_prompt, score_response
+from cognitive_measurement.aime_edit_pilot import (
+    PROMPT_END, pair_rejection, render_prompt, rollout_generation_budget, score_response,
+)
 
 
 def test_score_response_recovers_multiline_and_inline_boxes():
@@ -20,6 +22,28 @@ def test_base_completion_cue_is_opt_in_for_new_batches():
     prompt = "Question:\nSolve for x.\nPartial reasoning:\n" + PROMPT_END
     assert render_prompt(prompt, "completion", None) == prompt
     assert render_prompt(prompt, "completion_solution", None) == prompt + "\n\nSolution:\n"
+
+
+def test_rollout_uses_one_generation_limit_for_all_prefixes_of_a_model():
+    class FakeTokenizer:
+        def encode(self, prompt, add_special_tokens):
+            assert not add_special_tokens
+            return prompt.split()
+
+    model = {"id": "model", "revision": "pinned", "context_window": 8, "prompt_style": "completion"}
+    items = [{"item_id": "early", "prompt": "one two"}, {"item_id": "late", "prompt": "one two three four five"}]
+    budget = rollout_generation_budget(model, items, FakeTokenizer(), requested=6)
+    assert budget["longest_prompt_item_id"] == "late"
+    assert budget["longest_prompt_tokens"] == 5
+    assert budget["effective_max_new_tokens"] == 3
+
+
+def test_score_response_reads_explicit_aime_sum_equations():
+    assert score_response(r"Final answer: \(m + n = 33\).", "eos", False) == (33, "ok")
+    assert score_response("Therefore, the answer is Q + R = 804.", "eos", False) == (804, "ok")
+    assert score_response("The final answer is: 10", "eos", False) == (10, "ok")
+    assert score_response(r"Final answer: \(m + n = 25 + 8\).", "eos", False) == (None, "malformed_final")
+    assert score_response("I need the sum; m + n = 33 might be one candidate.", "eos", False) == (None, "missing_final")
 
 
 def test_score_response_distinguishes_failed_outputs():

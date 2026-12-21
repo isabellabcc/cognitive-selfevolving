@@ -233,14 +233,35 @@ def response_seed(config, model_id, item, repeat):
     return stable_seed(config["seed"], model_id, item["pair_id"] or item["item_id"], repeat)
 
 
-def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=()):
-    manifest, items = load_run(path)
+def rollout_generation_budget(model, items, tokenizer, requested):
+    window = model["context_window"]
+    prompt_lengths = {}
+    for item in items:
+        prompt = render_prompt(item["prompt"], model["prompt_style"], tokenizer)
+        prompt_lengths[item["item_id"]] = len(tokenizer.encode(prompt, add_special_tokens=False))
+    longest = max(prompt_lengths, key=prompt_lengths.get)
+    cap = min(requested, window - prompt_lengths[longest])
+    if cap <= 0:
+        raise PipelineError(f"{model['id']} cannot fit frozen item {longest} within {window} tokens")
+    return {
+        "model_revision": model["revision"],
+        "context_window": window,
+        "longest_prompt_item_id": longest,
+        "longest_prompt_tokens": prompt_lengths[longest],
+        "requested_new_tokens": requested,
+        "effective_max_new_tokens": cap,
+    }
+
+
+def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=(), rollout_repeats=()):
+    manifest, frozen_items = load_run(path)
+    items = frozen_items
     config = manifest["config"]
     keys = load_json(path / "private" / "scoring_keys.json")
     if set(slots) - {model["slot"] for model in config["models"]}:
         raise PipelineError("Unknown model slot for this frozen batch")
     models = [m for m in config["models"] if not slots or m["slot"] in slots]
-    if repeat == 2:
+    if repeat == 2 and not rollout_repeats:
         retest = manifest.get("retest_pair_ids", config.get("retest_pair_ids", []))
         items = [item for item in items if item["pair_id"] in retest]
         if not items:
@@ -248,30 +269,46 @@ def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=()):
     if set(pair_ids) - {item["pair_id"] for item in items}:
         raise PipelineError("Unknown or unavailable pair ID for this round")
     items = [item for item in items if not pair_ids or item["pair_id"] in pair_ids]
+    repeat_ids = rollout_repeats or (repeat,)
     output = path / "responses.csv"
+    budget_output = path / "generation_budgets.json"
     with batch_lock(path):
         observed = read_csv(output) if output.exists() else []
+        budgets = load_json(budget_output) if budget_output.exists() else {}
         records = {(r["model_id"], r["item_id"], int(r["repeat_id"])): r for r in observed}
         if len(records) != len(observed):
             raise PipelineError("Duplicate response keys")
         for model in models:
-            missing = [r for r in items if records.get((model["id"], r["item_id"], repeat), {})
+            ordered = sorted(items, key=lambda r: stable_seed(config["seed"], model["id"], r["item_id"], "order"))
+            missing = [(item, attempt) for attempt in repeat_ids for item in ordered
+                       if records.get((model["id"], item["item_id"], attempt), {})
                        .get("generation_status") != "completed"]
             if not missing:
                 continue
             backend = backend_factory({"model": {**config["runtime"], **model}, "sampling": config["sampling"]})
             if backend.model_revision != model["revision"]:
                 raise PipelineError(f"Loaded revision differs from the frozen revision for {model['id']}")
-            for item in sorted(missing, key=lambda r: stable_seed(config["seed"], model["id"], r["item_id"], "order")):
+            max_new_tokens = config["sampling"]["max_new_tokens"]
+            if rollout_repeats and "context_window" in model:
+                budget = rollout_generation_budget(model, frozen_items, backend.tokenizer, max_new_tokens)
+                existing = budgets.get(model["id"])
+                if existing is not None and existing != budget:
+                    raise PipelineError(f"Generation budget changed for {model['id']}; use a new batch")
+                if existing is None:
+                    budgets[model["id"]] = budget
+                    write_json_atomic(budget_output, budgets)
+                max_new_tokens = budget["effective_max_new_tokens"]
+                print(f"{model['slot']} effective max_new_tokens={max_new_tokens}", flush=True)
+            for item, attempt in missing:
                 prompt = render_prompt(item["prompt"], model["prompt_style"], backend.tokenizer)
-                seed = response_seed(config, model["id"], item, repeat)
+                seed = response_seed(config, model["id"], item, attempt)
                 record = {
                     **{f: item[f] for f in ("batch_id", "item_id", "problem_id", "pair_id", "condition")},
                     "model_id": model["id"], "model_revision": model["revision"], "panel_slot": model["slot"],
-                    "repeat_id": repeat, "seed": seed,
+                    "repeat_id": attempt, "seed": seed,
                 }
                 try:
-                    result = backend.generate(prompt, seed, config["sampling"]["max_new_tokens"])
+                    result = backend.generate(prompt, seed, max_new_tokens)
                 except RuntimeError as exc:
                     record.update(generation_status="generation_error", error=str(exc))
                 else:
@@ -280,9 +317,10 @@ def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=()):
                     )
                     record.update(result, generation_status="completed", prediction=prediction,
                                   parse_status=parse_status, is_correct=int(prediction == keys[item["item_id"]]))
-                records[model["id"], item["item_id"], repeat] = record
+                records[model["id"], item["item_id"], attempt] = record
                 write_csv(output, records.values(), RESPONSE_FIELDS)
-                print(f"{model['slot']} {item['item_id']} {record['generation_status']}", flush=True)
+                suffix = f" repeat={attempt}" if rollout_repeats else ""
+                print(f"{model['slot']} {item['item_id']} {record['generation_status']}{suffix}", flush=True)
             del backend
             gc.collect()
 
