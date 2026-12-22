@@ -11,7 +11,7 @@ import yaml
 
 from pipeline.common import PipelineError, config_hash, sha256_file, write_json_atomic
 from .aime_edit_pilot import (
-    ANSWER_PARSER_VERSION, PROMPT_END, batch_lock, check_hashes, collect,
+    ANSWER_PARSER_VERSION, PROMPT_END, RESPONSE_FIELDS, batch_lock, check_hashes, collect,
     intact_delimiters, load_json, load_run, read_config, read_csv, response_seed,
     score_answer, verified_block_boundaries,
 )
@@ -20,6 +20,7 @@ from .batch import batch_directory, new_directory, write_csv
 
 STATES = ("r0", "early", "late")
 CONTRASTS = (("early", "r0"), ("late", "early"), ("late", "r0"))
+PERTURBED_LATE = "late_perturbed"
 
 
 def prepare(source, destination, config_path):
@@ -123,6 +124,91 @@ def collect_rollout(path, through_repeat=None, **kwargs):
     collect(path, rollout_repeats=tuple(range(1, through + 1)), **kwargs)
 
 
+def validate_response(row, item, model, config, repeat_ids):
+    repeat = int(row["repeat_id"])
+    if (repeat not in repeat_ids or row["panel_slot"] != model["slot"]
+            or any(row[f] != item[f] for f in ("batch_id", "problem_id", "condition", "pair_id"))
+            or row["model_revision"] != model["revision"]
+            or int(row["seed"]) != response_seed(config, model["id"], item, repeat)):
+        raise PipelineError(f"Invalid rollout response: {model['id']} {item['item_id']} repeat {repeat}")
+    return repeat
+
+
+def reuse_rollouts(path, previous):
+    new, items = load_rollout(path)
+    old, old_items = load_rollout(previous)
+    current = new["config"]
+    previous_config = old["config"]
+    if path == previous or any(current[k] != previous_config[k] for k in ("seed", "sampling", "runtime")):
+        raise PipelineError("Reuse requires a different batch with identical sampling, seed and runtime")
+    old_keys = load_json(previous / "private" / "scoring_keys.json")
+    keys = load_json(path / "private" / "scoring_keys.json")
+    old_items_by_id = {i["item_id"]: i for i in old_items}
+    if keys != old_keys or len(items) != len(old_items) or any(
+        {**item, "batch_id": previous.name} != old_items_by_id.get(item["item_id"]) for item in items
+    ):
+        raise PipelineError("Reuse requires identical rollout prompts, states and scoring keys")
+
+    old_models = {m["id"]: m for m in previous_config["models"]}
+    shared = {m["id"]: m for m in current["models"] if m == old_models.get(m["id"])}
+    allowed_repeats = range(1, min(current["repeats_per_state"], previous_config["repeats_per_state"]) + 1)
+    with batch_lock(previous):
+        source = previous / "responses.csv"
+        source_hash = sha256_file(source)
+        rows = read_csv(source)
+        budgets = load_json(previous / "generation_budgets.json")
+    reused = {}
+    for row in rows:
+        model = shared.get(row["model_id"])
+        if model is None or row["generation_status"] != "completed" or int(row["repeat_id"]) not in allowed_repeats:
+            continue
+        item = old_items_by_id[row["item_id"]]
+        repeat = validate_response(row, item, model, current, allowed_repeats)
+        key = model["id"], item["item_id"], repeat
+        budget = budgets.get(model["id"])
+        if (key in reused or budget is None or budget["model_revision"] != model["revision"]
+                or budget["requested_new_tokens"] != current["sampling"]["max_new_tokens"]):
+            raise PipelineError(f"Source response is duplicated or lacks the frozen budget: {key}")
+        reused[key] = {**row, "batch_id": path.name}
+    if not reused:
+        raise PipelineError("No completed responses match the new frozen rollout")
+    counts = Counter(model for model, _, _ in reused)
+    with batch_lock(path):
+        if (path / "responses.csv").exists():
+            raise PipelineError("Reuse must run before collection begins")
+        write_json_atomic(path / "generation_budgets.json", {model: budgets[model] for model in counts})
+        write_json_atomic(path / "reuse_manifest.json", {
+            "batch_id": path.name, "previous_batch": previous.name, "source_responses_sha256": source_hash,
+            "reused_counts_by_model": dict(counts),
+        })
+        write_csv(path / "responses.csv", reused.values(), RESPONSE_FIELDS)
+    print(f"Reused {len(reused)} rollout responses")
+
+
+def paired_response_metrics(linked):
+    deltas = [(int(more["is_correct"]) - int(less["is_correct"]), more, less) for more, less in linked]
+    parsed = [d for d, a, b in deltas if a["parse_status"] == b["parse_status"] == "ok"]
+    both_finish = [d for d, a, b in deltas if "length_cutoff" not in (a["parse_status"], b["parse_status"])]
+    total = sum(d for d, _, _ in deltas)
+    n = len(deltas)
+    more_cutoffs = sum(a["parse_status"] == "length_cutoff" for _, a, _ in deltas)
+    less_cutoffs = sum(b["parse_status"] == "length_cutoff" for _, _, b in deltas)
+    return {
+        "complete_pairs": n,
+        "more_only_correct": sum(d > 0 for d, _, _ in deltas),
+        "less_only_correct": sum(d < 0 for d, _, _ in deltas),
+        "pass_rate_difference": total / n if n else None,
+        "more_length_cutoffs": more_cutoffs,
+        "less_length_cutoffs": less_cutoffs,
+        "both_not_cutoff_pairs": len(both_finish),
+        "not_cutoff_difference": sum(both_finish) / len(both_finish) if both_finish else None,
+        "cutoff_sensitivity_lower": (total - less_cutoffs) / n if n else None,
+        "cutoff_sensitivity_upper": (total + more_cutoffs) / n if n else None,
+        "both_parsed_pairs": len(parsed),
+        "parsed_only_difference": sum(parsed) / len(parsed) if parsed else None,
+    }
+
+
 def summarize(path):
     manifest, items = load_rollout(path)
     config = manifest["config"]
@@ -130,81 +216,127 @@ def summarize(path):
     models = {r["id"]: r for r in config["models"]}
     repeat_ids = range(1, config["repeats_per_state"] + 1)
     problems = list(dict.fromkeys(r["problem_id"] for r in items))
-    offsets = {(r["problem_id"], r["condition"]): r["block_index"] for r in items}
+    by_state = {(r["problem_id"], r["condition"]): r for r in items}
+    report_items = config.get("report_item_ids_by_slot", {})
+    collect_items = config.get("collect_item_ids_by_slot", {})
+    perturbations = config.get("late_perturbations", {})
+    contrasts = CONTRASTS + (((PERTURBED_LATE, "late"),) if perturbations else ())
+    states = STATES + ((PERTURBED_LATE,) if perturbations else ())
 
     with batch_lock(path):
-        rows = read_csv(path / "responses.csv")
+        response_path = path / "responses.csv"
+        rows = read_csv(response_path) if response_path.exists() else []
         observed = {}
         for row in rows:
             item, model = expected_items[row["item_id"]], models[row["model_id"]]
-            repeat = int(row["repeat_id"])
+            repeat = validate_response(row, item, model, config, repeat_ids)
+            if row["item_id"] not in report_items.get(model["slot"], expected_items):
+                raise PipelineError(f"Unexpected rollout response for {row['model_id']} {row['item_id']}")
             key = row["model_id"], row["problem_id"], row["condition"], repeat
-            if (key in observed or repeat not in repeat_ids
-                    or any(row[f] != item[f] for f in ("batch_id", "problem_id", "condition", "pair_id"))
-                    or row["model_revision"] != model["revision"]
-                    or int(row["seed"]) != response_seed(config, model["id"], item, repeat)):
-                raise PipelineError(f"Invalid or duplicate rollout response: {key}")
+            if key in observed:
+                raise PipelineError(f"Duplicate rollout response: {key}")
             observed[key] = row
         complete = {k: row for k, row in observed.items() if row["generation_status"] == "completed"}
         rates, effects, macro = [], [], []
-        for model in models:
+        perturbation_pairs = []
+        for model, spec in models.items():
+            selected = report_items.get(spec["slot"], expected_items)
             for pid in problems:
-                for state in STATES:
+                scheduled = {state: by_state[pid, state] for state in states
+                             if (pid, state) in by_state and by_state[pid, state]["item_id"] in selected}
+                for state, item in scheduled.items():
                     records = [complete[model, pid, state, j] for j in repeat_ids if (model, pid, state, j) in complete]
                     scores = Counter(r["parse_status"] for r in records)
                     correct = sum(r["is_correct"] == "1" for r in records)
+                    not_cutoff = len(records) - scores["length_cutoff"]
                     rates.append({
-                        "model_id": model, "problem_id": pid, "state": state, "block_index": offsets[pid, state],
+                        "model_id": model, "problem_id": pid, "state": state, "block_index": item["block_index"],
                         "planned": len(repeat_ids), "completed": len(records), "correct": correct,
                         "pass_rate": correct / len(records) if records else None,
+                        "not_cutoff_responses": not_cutoff,
+                        "pass_rate_without_cutoffs": correct / not_cutoff if not_cutoff else None,
                         "scored_answers": scores["ok"], "length_cutoffs": scores["length_cutoff"],
                         "other_unscored": len(records) - scores["ok"] - scores["length_cutoff"],
                     })
-                for more, less in CONTRASTS:
+                for more, less in contrasts:
+                    if more not in scheduled or less not in scheduled:
+                        continue
                     linked = [(complete[model, pid, more, j], complete[model, pid, less, j]) for j in repeat_ids
                               if (model, pid, more, j) in complete and (model, pid, less, j) in complete]
-                    differences = [(int(a["is_correct"]) - int(b["is_correct"]), a, b) for a, b in linked]
-                    valid = [d for d, a, b in differences if a["parse_status"] == b["parse_status"] == "ok"]
                     effects.append({
                         "model_id": model, "problem_id": pid, "contrast": f"{more}_minus_{less}",
-                        "complete_pairs": len(linked), "more_only_correct": sum(d > 0 for d, _, _ in differences),
-                        "less_only_correct": sum(d < 0 for d, _, _ in differences),
-                        "pass_rate_difference": sum(d for d, _, _ in differences) / len(linked) if linked else None,
-                        "both_parsed_pairs": len(valid),
-                        "parsed_only_difference": sum(valid) / len(valid) if valid else None,
+                        **paired_response_metrics(linked),
                     })
-            for more, less in CONTRASTS:
+                    if more == PERTURBED_LATE:
+                        expected = perturbations[pid]["result_if_used"]
+                        for repeat in repeat_ids:
+                            clean = observed.get((model, pid, less, repeat), {})
+                            edited = observed.get((model, pid, more, repeat), {})
+                            matches = (int(edited["prediction"] == str(expected))
+                                       if edited.get("parse_status") == "ok" else None)
+                            perturbation_pairs.append({
+                                "model_id": model, "problem_id": pid, "repeat_id": repeat,
+                                "seed": response_seed(config, model, scheduled[less], repeat),
+                                "clean_prediction": clean.get("prediction"), "edited_prediction": edited.get("prediction"),
+                                "clean_generation_status": clean.get("generation_status"),
+                                "edited_generation_status": edited.get("generation_status"),
+                                "clean_parse_status": clean.get("parse_status"), "edited_parse_status": edited.get("parse_status"),
+                                "result_if_used": expected, "matches_edited_result": matches,
+                            })
+            for more, less in contrasts:
                 name = f"{more}_minus_{less}"
-                differences = [r["pass_rate_difference"] for r in effects
-                               if r["model_id"] == model and r["contrast"] == name and r["complete_pairs"] == len(repeat_ids)]
+                planned = [r for r in effects if r["model_id"] == model and r["contrast"] == name]
+                if not planned:
+                    continue
+                full = [r for r in planned if r["complete_pairs"] == len(repeat_ids)]
+                differences = [r["pass_rate_difference"] for r in full]
                 macro.append({
-                    "model_id": model, "contrast": name, "planned_problems": len(problems),
+                    "model_id": model, "contrast": name, "planned_problems": len(planned),
                     "fully_paired_problems": len(differences), "positive_problems": sum(d > 0 for d in differences),
                     "equal_problem_mean_delta": sum(differences) / len(differences) if differences else None,
+                    "cutoff_sensitivity_lower": sum(r["cutoff_sensitivity_lower"] for r in full) / len(full) if full else None,
+                    "cutoff_sensitivity_upper": sum(r["cutoff_sensitivity_upper"] for r in full) / len(full) if full else None,
                 })
         write_csv(path / "checkpoint_rates.csv", rates)
         write_csv(path / "checkpoint_effects.csv", effects)
+        if perturbation_pairs:
+            write_csv(path / "perturbation_pairs.csv", perturbation_pairs)
         budget_path = path / "generation_budgets.json"
-        write_json_atomic(path / "rollout_summary.json", {
+        budgets = {**manifest.get("reused_generation_budgets", {}),
+                   **(load_json(budget_path) if budget_path.exists() else {})}
+        report = {
             "batch_id": path.name, "planned": manifest["planned_calls"], "completed": len(complete),
             "generation_errors": len(observed) - len(complete), "problem_level_contrasts": macro,
             "primary_contrast": manifest["primary_contrast"],
-            "generation_budgets": load_json(budget_path) if budget_path.exists() else {},
+            "generation_budgets": budgets,
             "scoring_policy": "Format failures and cutoffs count as zero, execution failures are missing.",
+            "cutoff_sensitivity": "Bounds let each length-cutoff response resolve as either correct or incorrect. "
+                                  "The non-cutoff comparison is descriptive and conditions on both outputs completing.",
             "scope": "A fixed model checkpoint is sampled under all three conditions. Effects are descriptive.",
-        })
+        }
+        if perturbations:
+            required = {(model, item_id, repeat) for model, spec in models.items()
+                        for item_id in collect_items[spec["slot"]] for repeat in repeat_ids}
+            completed_items = {(row["model_id"], row["item_id"], int(row["repeat_id"])) for row in complete.values()}
+            report.update(required_calls=len(required), required_completed=len(required & completed_items),
+                          reused_response_counts=manifest["reused_response_counts"], late_perturbations=perturbations)
+        write_json_atomic(path / "rollout_summary.json", report)
+        return report
 
 
-def main():
+def main(*, default_run_batch="aime24_checkpoint_rollout_002",
+         default_config=Path("configs/aime2024_checkpoint_rollout.yaml")):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--outputs-root", type=Path, default=Path("outputs"))
     parser.add_argument("--source-batch", default="aime24_editpilot_001")
-    parser.add_argument("--run-batch", default="aime24_checkpoint_rollout_002")
+    parser.add_argument("--run-batch", default=default_run_batch)
     stages = parser.add_subparsers(dest="stage", required=True)
     prep = stages.add_parser("prepare")
-    prep.add_argument("--config", type=Path, default=Path("configs/aime2024_checkpoint_rollout.yaml"))
+    prep.add_argument("--config", type=Path, default=default_config)
     run = stages.add_parser("collect")
     run.add_argument("--through-repeat", type=int, help="stop after this many repeats per state")
+    reuse = stages.add_parser("reuse", help="reuse earlier responses with identical frozen tasks")
+    reuse.add_argument("--from-run", required=True)
     stages.add_parser("summarize")
     args = parser.parse_args()
     try:
@@ -214,6 +346,8 @@ def main():
             prepare(source, path, args.config)
         elif args.stage == "collect":
             collect_rollout(path, args.through_repeat)
+        elif args.stage == "reuse":
+            reuse_rollouts(path, batch_directory(args.outputs_root, args.from_run))
         else:
             summarize(path)
     except (PipelineError, OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:

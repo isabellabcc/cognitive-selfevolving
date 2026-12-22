@@ -81,7 +81,20 @@ python -m cognitive_measurement.aime_edit_pilot --run-batch aime24_editpilot_run
 
 `responses.csv` 记录两轮逐模型响应，`response_qc.json` 报告完成率、截断、格式失败与极端题项，`paired_effects.csv` 报告第一轮的四类配对结果及正确率差，`retest_effects.csv` 在共同完成两轮的模型上计算首测与重测方向，零差单列为方向未定。此批只用于诊断响应质量和编辑效应。稳定的逐节点 2PL 参数及留出预测仍用下一节的正式设计验证。
 
-### 同模型多次续答与累积前缀对照
+### AIME 检查点实验运行顺序
+
+编号按实验先后排列，脚本名标出每轮的测试重点。批次 ID 继续用于查找和复用已有结果。
+
+| 编号 | 运行入口 | 测试重点 | 默认输出批次 |
+| --- | --- | --- | --- |
+| 01 | [run_01_short_context_rollout.py](../cognitive_measurement/aime_runs/run_01_short_context_rollout.py) | 早、晚前缀的首轮测量及短预算诊断 | `aime24_checkpoint_rollout_002` |
+| 02 | [run_02_long_context_rollout.py](../cognitive_measurement/aime_runs/run_02_long_context_rollout.py) | 用 Qwen2.5-3B-Instruct 扩展上下文，复用匹配响应 | `aime24_checkpoint_rollout_003` |
+| 03 | [run_03_r1_prefill_diagnostics.py](../cognitive_measurement/aime_runs/run_03_r1_prefill_diagnostics.py) | R1 接入抽查、I-01 单值扰动、II-07 长预算诊断 | `aime24_checkpoint_validity_004` |
+| 04 | [run_04_r1_rerun_late_perturbations.py](../cognitive_measurement/aime_runs/run_04_r1_rerun_late_perturbations.py) | 重跑 R1 全部续写条件，两模型作答 I-01 和 II-04 扰动 | `aime24_checkpoint_rollout_004` |
+
+从仓库根目录通过 `python -m` 启动。第 04 轮从第 02 轮冻结的 `003` 读取题项，并接收可复用的历史归档。第 03 轮的产物是独立诊断。
+
+### 01　同模型多次续答与累积前缀对照
 
 `aime24_checkpoint_rollout_002` 从源批次 `aime24_editpilot_001` 的四道 AIME 题各取一条正确轨迹。每题有三个状态。R₀ 只有题干，早前缀止于相关方程或初始计数，晚前缀包含解出的关键中间量并止于终答之前。两个前缀来自同一轨迹，早前缀等于将晚前缀末尾新增的连续区间删除后的文本。所有输入使用既定的剩余认知需求模板。不同输入的字符偏移、提示和两节点之间的新增原文分别保存。[先导配置](../configs/aime2024_checkpoint_rollout.yaml)
 
@@ -92,12 +105,53 @@ Qwen 数学指令版的上下文为 4,096 tokens。采集前将该模型的所�
 从仓库根目录执行下列命令。上传已冻结目录后，从 `collect` 开始。也可以先只采每个状态两次，再补齐剩余四次，调用按同一批次续跑。
 
 ~~~bash
-python -m cognitive_measurement.aime_checkpoint_rollout --run-batch aime24_checkpoint_rollout_002 prepare
-python -m cognitive_measurement.aime_checkpoint_rollout --run-batch aime24_checkpoint_rollout_002 collect
-python -m cognitive_measurement.aime_checkpoint_rollout --run-batch aime24_checkpoint_rollout_002 summarize
+python -m cognitive_measurement.aime_runs.run_01_short_context_rollout prepare
+python -m cognitive_measurement.aime_runs.run_01_short_context_rollout collect
+python -m cognitive_measurement.aime_runs.run_01_short_context_rollout summarize
 ~~~
 
 `checkpoint_rates.csv` 报告每道题各状态的答对次数、续答次数、生成截断和判分失败。`checkpoint_effects.csv` 报告晚前缀相对 R₀、早前缀相对 R₀、晚前缀相对早前缀的同种子配对差值，并给出两侧都可判分时的敏感性统计。主要对比是晚前缀相对 R₀，晚前缀相对早前缀反映增加的连续推理区间能否进一步提高续答率。汇总按原题等权。四道题上的重复作答用于检验同模型的成功率变化，正式 IRT 标定继续使用多检查点响应面板和独立锚题。
+
+### 02　长上下文响应面板
+
+如果 Qwen2.5-Math-1.5B 的续答受短上下文限制，将其 `002` 结果保留为短预算诊断。另开 `aime24_checkpoint_rollout_003`，由 Qwen2.5-3B-Instruct 接替该档。它支持 32,768 tokens 上下文及 8,192 tokens 生成。三个状态的累计前缀、随机种子和设置沿用 `002`。Phi 和 DeepSeek 在 `002` 已完成且完全匹配的响应可复用，最多 144 条。Qwen2.5-3B-Instruct 的候选能力仍需实测。[长上下文配置](../configs/aime2024_checkpoint_long_context.yaml) · [Qwen2.5-3B-Instruct 模型卡](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct)
+
+~~~bash
+python -m cognitive_measurement.aime_runs.run_02_long_context_rollout prepare
+python -m cognitive_measurement.aime_runs.run_02_long_context_rollout reuse --from-run aime24_checkpoint_rollout_002
+python -m cognitive_measurement.aime_runs.run_02_long_context_rollout collect
+python -m cognitive_measurement.aime_runs.run_02_long_context_rollout summarize
+~~~
+
+已上传冻结批次时跳过准备步骤。旧批次未采到可复用数据时跳过复用步骤。先用固定预算内的成功率描述实际运行表现，再另报两侧均未截断的配对差值。对于截断响应，敏感性区间允许其完整结果取对或错，判断阶段差异是否可能被截断解释。过滤截断后的差值按描述性结果解释，因为能否在预算内完成本身可能受前缀影响。
+
+### 03　R1 的续写有效性检查
+
+`003` 的 R1 聊天输入把轨迹放在 user 消息里，随后打开新的 assistant 回合。诊断将原轨迹接在固定版本聊天模板的 `<think>` 后，保留断点及其换行。空前缀使用原来的题干和聊天输入，因此可以复用预算和种子相同的 II-7 `r0` 响应。
+
+~~~bash
+python -m cognitive_measurement.aime_runs.run_03_r1_prefill_diagnostics --reuse-from /path/to/aime24_checkpoint_rollout_002
+~~~
+
+默认从冻结的 `003` 准备 `aime24_checkpoint_validity_004`。如果旧响应就在 `003`，可以省略 `--reuse-from`。缺少可复用数据时，脚本按原预算补跑 II-7 的 `r0`。创建新批次时用 `--fresh-short` 可在当前环境重采短预算组。用同一批次 ID 重试会跳过已完成的响应。`--prepare-only` 可先冻结任务，`--report-only` 可从已生成的响应重建报告，`--hf-cache` 可指定模型缓存目录。
+
+1. 用原来的 8,192 tokens 和前两个种子，抽查 I-01 和 II-7 的晚前缀。将报告中的断点结尾和新生成开头一起读，判断模型从已知中间量开始、回头重算，还是重复题意和解题开头。
+2. 用同样的 I-01 晚前缀和种子，把末句的 `t = 24 minutes.` 改为 `t = 34 minutes.`。若续写把 34 代入计算，说明末尾的预填状态影响了后续推理。前文仍留有 24 的验算，若模型回算或恢复 24，应结合它是否接着断点推理来解读，并降低对 R 作为固定状态测量的信心。
+3. 仅对 DeepSeek 的 II-7 `r0` 使用 32,768 tokens 重跑六个原种子。`validity_report.json` 按同种子并列停止原因、终答和判分，同时记录长输出是否超过旧上限，以及与短输出共有的文本开头长度。若同种子在不同运行环境中走出了不同的轨迹，短、长结果的差异同时受到采样轨迹变化的影响。较长预算下仍截断的响应表示该预算仍未跑完。已经结束的错误终答与判分失败分别记录。完整续写见 `responses.csv`，实际预算见 `generation_budgets.json`。
+
+### 04　修正 R1 续写后的重跑与双题扰动
+
+新批次 `aime24_checkpoint_rollout_004` 以 `003` 为模板。R1 的四题 `early` 和 `late` 用修正后的 assistant 预填各重跑六次。原 `r0` 输入为空前缀，配置匹配的历史响应可复用，缺少的 `r0` 由本轮补采。工作面板排除旧的 Qwen2.5-Math-1.5B-Instruct。其他模型的原样组在题项、评分键、模型、种子、采样、运行配置和有效生成上限匹配时合并进本轮。
+
+R1 和第二个模型各用六个原种子新答 I-01 与 II-04 的扰动 `late`。只改检查点末句，分别把 `t = 24` 改为 `t = 34`、把 `x = 2^(-7/24)` 改为 `x = 2^(-5/24)`。第二个模型默认 Phi，指定 `--comparison-slot qwen_instruct` 可改用 Qwen2.5-3B-Instruct。第二个模型沿用自己的聊天格式，同题原样 `late` 和扰动 `late` 使用相同种子和生成上限。历史原样 `late` 缺失时补采。
+
+~~~bash
+python -m cognitive_measurement.aime_runs.run_04_r1_rerun_late_perturbations --reuse-from /path/to/aime24_checkpoint_rollout_002 run
+~~~
+
+归档在源目录或同级 `002` 时可省略 `--reuse-from`。也可分别执行 `prepare`、`collect` 和 `summarize`。用原批次 ID 续跑会跳过已经完成的响应。
+
+`responses.csv` 合并历史有效记录和本轮响应。`checkpoint_rates.csv`、`checkpoint_effects.csv` 和 `rollout_summary.json` 汇总原样和扰动条件。`perturbation_pairs.csv` 按题、模型、种子对照两组终答和判分状态，并标记扰动终答是否等于沿用错误中间量所得的 214 或 91。是否沿用了错误中间量还要核对原始续写。
 
 ## 4　怎样验证 2PL 确实测到了认知状态变化
 

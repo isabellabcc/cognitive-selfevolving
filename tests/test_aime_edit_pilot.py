@@ -1,5 +1,9 @@
+import pytest
+
+from cognitive_measurement.aime_checkpoint_rollout import paired_response_metrics
+from cognitive_measurement.aime_checkpoint_validity import perturb
 from cognitive_measurement.aime_edit_pilot import (
-    PROMPT_END, pair_rejection, render_prompt, rollout_generation_budget, score_response,
+    DEEPSEEK_PREFILL, PROMPT_END, pair_rejection, render_prompt, rollout_generation_budget, score_response,
 )
 
 
@@ -36,6 +40,50 @@ def test_rollout_uses_one_generation_limit_for_all_prefixes_of_a_model():
     assert budget["longest_prompt_item_id"] == "late"
     assert budget["longest_prompt_tokens"] == 5
     assert budget["effective_max_new_tokens"] == 3
+
+
+def test_deepseek_prefill_preserves_the_exact_breakpoint_in_the_assistant_turn():
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+            assert not tokenize and add_generation_prompt
+            assert [message["role"] for message in messages] == ["user"]
+            return "<｜User｜>" + messages[0]["content"] + "<｜Assistant｜><think>\n"
+
+    tokenizer = FakeTokenizer()
+    r0 = "Question:\nSolve a problem.\nPartial reasoning:\n" + PROMPT_END
+    prefix = "We already found t = 24 minutes.\n\nTherefore t = 24 minutes.\n\n"
+    clean = {"prompt": r0.removesuffix(PROMPT_END) + prefix + PROMPT_END}
+    variant = perturb(clean)
+    baseline = render_prompt(r0, "chat", tokenizer)
+    assert render_prompt(r0, DEEPSEEK_PREFILL, tokenizer) == baseline
+    assert render_prompt(clean["prompt"], DEEPSEEK_PREFILL, tokenizer) == baseline + prefix
+    assert render_prompt(variant["prompt"], DEEPSEEK_PREFILL, tokenizer) == (
+        baseline + prefix.replace("Therefore t = 24", "Therefore t = 34")
+    )
+
+
+def test_rollout_can_raise_only_the_target_items_budget():
+    class FakeTokenizer:
+        def encode(self, prompt, add_special_tokens):
+            return prompt.split()
+
+    model = {"id": "model", "revision": "pinned", "context_window": 12, "prompt_style": "completion"}
+    items = [{"item_id": "r0-long", "prompt": "one two"}, {"item_id": "late", "prompt": "one two three four five"}]
+    budget = rollout_generation_budget(model, items, FakeTokenizer(), 6, {"r0-long": 11})
+    assert budget["effective_max_new_tokens"] == 6
+    assert budget["item_overrides"] == {"r0-long": {"requested_new_tokens": 11, "effective_max_new_tokens": 10}}
+
+
+def test_rollout_keeps_truncations_separate_from_completed_wrong_answers():
+    right = {"is_correct": "1", "parse_status": "ok"}
+    wrong = {"is_correct": "0", "parse_status": "ok"}
+    cutoff = {"is_correct": "0", "parse_status": "length_cutoff"}
+    stats = paired_response_metrics([(right, cutoff), (cutoff, right), (right, wrong)])
+    assert stats["pass_rate_difference"] == pytest.approx(1 / 3)
+    assert stats["not_cutoff_difference"] == 1
+    assert stats["both_not_cutoff_pairs"] == 1
+    assert stats["cutoff_sensitivity_lower"] == 0
+    assert stats["cutoff_sensitivity_upper"] == pytest.approx(2 / 3)
 
 
 def test_score_response_reads_explicit_aime_sum_equations():

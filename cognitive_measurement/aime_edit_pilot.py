@@ -16,8 +16,10 @@ from .aime_base_pilot import ANSWER_PARSER_VERSION, SOLUTION_CUE, AimeBackend, b
 from .batch import batch_directory, new_directory, write_csv
 
 
-PROMPT_STYLES = {"completion", "completion_solution", "chat"}
+DEEPSEEK_PREFILL = "deepseek_reasoning_prefill"
+PROMPT_STYLES = {"completion", "completion_solution", "chat", DEEPSEEK_PREFILL}
 PROMPT_END = "\nContinue the reasoning and provide\nthe final answer."
+REASONING_HEADER = "\nPartial reasoning:\n"
 RESPONSE_FIELDS = (
     "batch_id", "item_id", "problem_id", "pair_id", "condition", "model_id", "model_revision",
     "panel_slot", "repeat_id", "seed", "generation_status", "raw_completion", "finish_reason",
@@ -219,21 +221,39 @@ def score_response(raw, reason, require_think_end):
     return prediction, status
 
 
+def split_reasoning_prompt(prompt):
+    question, header, prefix = prompt.removesuffix(PROMPT_END).partition(REASONING_HEADER)
+    if not header or not prompt.endswith(PROMPT_END):
+        raise PipelineError("Expected a frozen question and partial-reasoning prompt")
+    return question + header + PROMPT_END, prefix
+
+
 def render_prompt(prompt, style, tokenizer):
     if style == "completion_solution":
         return prompt + SOLUTION_CUE
-    if style == "chat":
-        return tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True,
-        )
-    return prompt
+    if style not in ("chat", DEEPSEEK_PREFILL):
+        return prompt
+    user_text, prefix = split_reasoning_prompt(prompt) if style == DEEPSEEK_PREFILL else (prompt, "")
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": user_text}], tokenize=False, add_generation_prompt=True,
+    )
+    if not prefix:
+        return rendered
+    # Extend the template's open assistant turn without adding EOS or trimming the breakpoint.
+    assistant = "<｜Assistant｜>"
+    think = "<think>\n"
+    if rendered.endswith(assistant):
+        rendered += think
+    if not rendered.endswith(assistant + think) or "</think>" in prefix or "<think>" in prefix:
+        raise PipelineError("Expected an open DeepSeek reasoning turn and an unmarked prefix")
+    return rendered + prefix
 
 
 def response_seed(config, model_id, item, repeat):
     return stable_seed(config["seed"], model_id, item["pair_id"] or item["item_id"], repeat)
 
 
-def rollout_generation_budget(model, items, tokenizer, requested):
+def rollout_generation_budget(model, items, tokenizer, requested, requested_by_item=None):
     window = model["context_window"]
     prompt_lengths = {}
     for item in items:
@@ -243,7 +263,7 @@ def rollout_generation_budget(model, items, tokenizer, requested):
     cap = min(requested, window - prompt_lengths[longest])
     if cap <= 0:
         raise PipelineError(f"{model['id']} cannot fit frozen item {longest} within {window} tokens")
-    return {
+    budget = {
         "model_revision": model["revision"],
         "context_window": window,
         "longest_prompt_item_id": longest,
@@ -251,6 +271,16 @@ def rollout_generation_budget(model, items, tokenizer, requested):
         "requested_new_tokens": requested,
         "effective_max_new_tokens": cap,
     }
+    if requested_by_item:
+        budget["item_overrides"] = {}
+        for item_id, limit in requested_by_item.items():
+            item_cap = min(limit, window - prompt_lengths[item_id])
+            if item_cap <= cap:
+                raise PipelineError(f"The length control for {item_id} must exceed the standard cap")
+            budget["item_overrides"][item_id] = {
+                "requested_new_tokens": limit, "effective_max_new_tokens": item_cap,
+            }
+    return budget
 
 
 def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=(), rollout_repeats=()):
@@ -270,6 +300,10 @@ def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=(), 
         raise PipelineError("Unknown or unavailable pair ID for this round")
     items = [item for item in items if not pair_ids or item["pair_id"] in pair_ids]
     repeat_ids = rollout_repeats or (repeat,)
+    repeat_limits = config.get("repeats_by_item", {}) if rollout_repeats else {}
+    requested_by_item = config.get("max_new_tokens_by_item", {}) if rollout_repeats else {}
+    items_by_slot = config.get("collect_item_ids_by_slot", {}) if rollout_repeats else {}
+    reused_caps = config.get("reused_effective_max_new_tokens_by_slot", {}) if rollout_repeats else {}
     output = path / "responses.csv"
     budget_output = path / "generation_budgets.json"
     with batch_lock(path):
@@ -279,18 +313,30 @@ def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=(), 
         if len(records) != len(observed):
             raise PipelineError("Duplicate response keys")
         for model in models:
-            ordered = sorted(items, key=lambda r: stable_seed(config["seed"], model["id"], r["item_id"], "order"))
+            selected_ids = items_by_slot.get(model["slot"])
+            selected = (item for item in items if selected_ids is None or item["item_id"] in selected_ids)
+            ordered = sorted(selected, key=lambda r: stable_seed(config["seed"], model["id"], r["item_id"], "order"))
             missing = [(item, attempt) for attempt in repeat_ids for item in ordered
-                       if records.get((model["id"], item["item_id"], attempt), {})
+                       if attempt <= repeat_limits.get(item["item_id"], repeat_ids[-1])
+                       and records.get((model["id"], item["item_id"], attempt), {})
                        .get("generation_status") != "completed"]
+            if requested_by_item:
+                missing.sort(key=lambda task: task[0]["item_id"] in requested_by_item)
             if not missing:
                 continue
             backend = backend_factory({"model": {**config["runtime"], **model}, "sampling": config["sampling"]})
             if backend.model_revision != model["revision"]:
                 raise PipelineError(f"Loaded revision differs from the frozen revision for {model['id']}")
             max_new_tokens = config["sampling"]["max_new_tokens"]
+            overrides = {}
             if rollout_repeats and "context_window" in model:
-                budget = rollout_generation_budget(model, frozen_items, backend.tokenizer, max_new_tokens)
+                budget = rollout_generation_budget(model, frozen_items, backend.tokenizer, max_new_tokens,
+                                                   requested_by_item)
+                if requested_by_item and budget["effective_max_new_tokens"] != max_new_tokens:
+                    raise PipelineError("The standard budget changed for the paired length control")
+                reused_cap = reused_caps.get(model["slot"])
+                if reused_cap is not None and budget["effective_max_new_tokens"] != reused_cap:
+                    raise PipelineError(f"The generation budget differs from reused responses for {model['id']}")
                 existing = budgets.get(model["id"])
                 if existing is not None and existing != budget:
                     raise PipelineError(f"Generation budget changed for {model['id']}; use a new batch")
@@ -298,9 +344,11 @@ def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=(), 
                     budgets[model["id"]] = budget
                     write_json_atomic(budget_output, budgets)
                 max_new_tokens = budget["effective_max_new_tokens"]
+                overrides = budget.get("item_overrides", {})
                 print(f"{model['slot']} effective max_new_tokens={max_new_tokens}", flush=True)
             for item, attempt in missing:
                 prompt = render_prompt(item["prompt"], model["prompt_style"], backend.tokenizer)
+                item_limit = overrides.get(item["item_id"], {}).get("effective_max_new_tokens", max_new_tokens)
                 seed = response_seed(config, model["id"], item, attempt)
                 record = {
                     **{f: item[f] for f in ("batch_id", "item_id", "problem_id", "pair_id", "condition")},
@@ -308,12 +356,15 @@ def collect(path, backend_factory=AimeBackend, repeat=1, slots=(), pair_ids=(), 
                     "repeat_id": attempt, "seed": seed,
                 }
                 try:
-                    result = backend.generate(prompt, seed, max_new_tokens)
+                    result = backend.generate(prompt, seed, item_limit)
                 except RuntimeError as exc:
                     record.update(generation_status="generation_error", error=str(exc))
                 else:
+                    prefilled_thinking = (model["prompt_style"] == DEEPSEEK_PREFILL
+                                          and int(item["prefix_char_count"]) > 0)
                     prediction, parse_status = score_response(
-                        result["raw_completion"], result["finish_reason"], prompt.rstrip().endswith("<think>"),
+                        result["raw_completion"], result["finish_reason"],
+                        prefilled_thinking or prompt.rstrip().endswith("<think>"),
                     )
                     record.update(result, generation_status="completed", prediction=prediction,
                                   parse_status=parse_status, is_correct=int(prediction == keys[item["item_id"]]))
